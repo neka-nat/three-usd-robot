@@ -17,6 +17,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import type * as THREE from "three";
 import {
   type AssetResolver,
   exportThreeUsdRobot,
@@ -27,7 +28,7 @@ import {
 } from "../src/index.js";
 
 const ISAAC_ROOT =
-  "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+  "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 const ASSET = process.argv[2] ?? "Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd";
 const OUT_DIR = new URL("../out/", import.meta.url).pathname;
 const CACHE_DIR = `${OUT_DIR}.isaac-cache/`;
@@ -90,10 +91,10 @@ const desc = robot.robot;
 let meshes = 0;
 let triangles = 0;
 robot.traverse((obj) => {
-  const mesh = obj as { isMesh?: boolean; geometry?: { getIndex(): { count: number } | null } };
-  if (!mesh.isMesh || !mesh.geometry) return;
+  const { isMesh, geometry } = obj as THREE.Mesh;
+  if (!isMesh) return;
   meshes++;
-  triangles += (mesh.geometry.getIndex()?.count ?? 0) / 3;
+  triangles += (geometry.getIndex() ?? geometry.getAttribute("position")).count / 3;
 });
 
 console.log(`\n${desc.name}: ${Object.keys(desc.links).length} links, ` +

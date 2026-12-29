@@ -366,14 +366,8 @@ export class TeachSession {
   }
 }
 
-/** Ghosts share the source's geometry; only their one material is theirs. */
 function disposeGhost(ghost: ThreeUsdRobot): void {
-  let material: THREE.Material | undefined;
-  ghost.traverse((o) => {
-    const mesh = o as THREE.Mesh;
-    if (mesh.isMesh && !material) material = mesh.material as THREE.Material;
-  });
-  material?.dispose();
   ghost.removeFromParent();
+  ghost.dispose();
 }
 

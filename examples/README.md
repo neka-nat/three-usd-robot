@@ -17,7 +17,9 @@ npm run dev
   one rigid unit), exposes a `lil-gui` slider per joint (via
   `three-usd-robot/extras`), and shows joint-axis helpers. Load any other asset
   with `?asset=<url>` (`.usda`/`.usdc`/
-  binary `.usd`/`.usdz` are auto-detected) — e.g. `?asset=/arm_anim.usda` shows
+  binary `.usd`/`.usdz` are auto-detected) — e.g. `?asset=/factory.usda` for a
+  whole **factory cell** (`npm run demo:factory` at the root writes it),
+  `?asset=/arm_anim.usda` shows
   the **animation playback** controls (a play toggle + time slider),
   `?asset=/textured_quad.usda` for a **textured** material (`UsdUVTexture`), or
   `?asset=/pbr_panel.usda` for a full **PBR** material (diffuse + normal +
@@ -25,7 +27,10 @@ npm run dev
   `?asset=/tiled_panel.usdz` for a **USDZ-embedded** texture tiled 4×4 with a
   `UsdTransform2d` (`wrapS`/`wrapT` + `st` transform), or
   `?asset=/cutout_panel.usda` for an **alpha-clip** cutout (opacity from the
-  texture's alpha + `opacityThreshold`).
+  texture's alpha + `opacityThreshold`). To compare, `?reflections=0`, `?gi=0`,
+  `?ao=0` and `?merge=0` switch off the light from the scene itself, its
+  place-dependent part, the ambient occlusion and the merged draw calls;
+  `?finish=1` adds the surface finish for close-up views.
 - **vite-basic-viewer** — a **React Three Fiber** viewer: `<UsdRobot>` from
   `three-usd-robot/react` inside a `<Canvas>`, with drei `OrbitControls` / `Grid`
   / `Bounds` (auto-frame). Also accepts `?asset=<url>`.

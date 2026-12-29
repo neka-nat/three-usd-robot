@@ -9,6 +9,10 @@
  * same layer — which is what `instanceable` prims use to pull a prototype.
  * Specializes ordering and live instancing are approximated. Not a full LIVRPS
  * engine — a pragmatic flattener.
+ *
+ * Flattening moves an attribute out of the layer that authored it, so
+ * asset-valued attributes are anchored first: each `AssetPath` gets the
+ * `resolvedPath` its own layer gives it, and keeps the authored string (M39).
  */
 
 import {
@@ -22,6 +26,7 @@ import {
   UsdMatrix,
   type UsdValue,
   type UsdaFile,
+  type VariantSetMap,
 } from "../parser/ast.js";
 import { parseUsda } from "../parser/parseUsda.js";
 import type { AssetResolver } from "./AssetResolver.js";
@@ -83,6 +88,7 @@ export async function composeFile(
   cache: LayerCache = new Map(),
 ): Promise<UsdaFile> {
   const warn = options.onWarn ?? (() => {});
+  const layerPrims = anchorPrims(file.prims, assetAnchor(baseUrl, resolver));
 
   // Sublayers (weaker than this layer). Listed strongest-first; fold weakest-up.
   let weak: PrimSpec[] = [];
@@ -106,13 +112,13 @@ export async function composeFile(
     options,
     warn,
     stack,
-    index: buildPathIndex(file.prims),
+    index: buildPathIndex(layerPrims),
     resolving: new Set(),
     cache,
   };
 
   const resolved: PrimSpec[] = [];
-  for (const prim of file.prims) resolved.push(await resolvePrim(prim, "", ctx));
+  for (const prim of layerPrims) resolved.push(await resolvePrim(prim, "", ctx));
 
   const prims = weak.length > 0 ? mergePrimLists(weak, resolved) : resolved;
   return { version: file.version, metadata: stripKeys(file.metadata, STRIP_KEYS), prims };
@@ -275,6 +281,112 @@ async function loadExternalFile(
 async function fetchLayerBytes(resolver: AssetResolver, url: string): Promise<Uint8Array> {
   if (resolver.fetchBytes) return resolver.fetchBytes(url);
   return new TextEncoder().encode(await resolver.fetchText(url));
+}
+
+// --- asset anchoring (resolve asset values against their own layer) ---------
+
+type AssetAnchor = (asset: AssetPath) => AssetPath;
+
+/** Resolves a layer's asset paths, one {@link AssetPath} per distinct string. */
+function assetAnchor(baseUrl: string, resolver: AssetResolver): AssetAnchor {
+  const anchored = new Map<string, AssetPath>();
+  return (asset) => {
+    // Already anchored: this file came out of an earlier composition.
+    if (!asset.path || asset.resolvedPath !== undefined) return asset;
+    let result = anchored.get(asset.path);
+    if (!result) {
+      try {
+        // URL resolvers percent-encode the token; consumers look for it literally.
+        const url = resolver.resolve(asset.path, baseUrl).replace(/%3CUDIM%3E/gi, "<UDIM>");
+        result = new AssetPath(asset.path, url);
+      } catch {
+        result = asset; // the consumer reports it when it tries to load the file
+      }
+      anchored.set(asset.path, result);
+    }
+    return result;
+  };
+}
+
+function anchorPrims(prims: PrimSpec[], anchor: AssetAnchor): PrimSpec[] {
+  return mapChanged(prims, (prim) => {
+    const properties = anchorProperties(prim.properties, anchor);
+    const children = anchorPrims(prim.children, anchor);
+    const variantSets = prim.variantSets && anchorVariantSets(prim.variantSets, anchor);
+    if (
+      properties === prim.properties &&
+      children === prim.children &&
+      variantSets === prim.variantSets
+    ) {
+      return prim;
+    }
+    return { ...prim, properties, children, ...(variantSets ? { variantSets } : {}) };
+  });
+}
+
+function anchorVariantSets(sets: VariantSetMap, anchor: AssetAnchor): VariantSetMap {
+  const out: VariantSetMap = {};
+  let changed = false;
+  for (const [setName, variants] of Object.entries(sets)) {
+    const next: VariantSetMap[string] = {};
+    for (const [variantName, variant] of Object.entries(variants)) {
+      const properties = anchorProperties(variant.properties, anchor);
+      const children = anchorPrims(variant.children, anchor);
+      if (properties === variant.properties && children === variant.children) {
+        next[variantName] = variant;
+      } else {
+        next[variantName] = { ...variant, properties, children };
+        changed = true;
+      }
+    }
+    out[setName] = next;
+  }
+  return changed ? out : sets;
+}
+
+function anchorProperties(properties: PropertySpec[], anchor: AssetAnchor): PropertySpec[] {
+  return mapChanged(properties, (prop) => {
+    if (prop.kind !== "attribute") return prop;
+    const value = prop.value === undefined ? undefined : anchorValue(prop.value, anchor);
+    let timeSamples = prop.timeSamples;
+    if (timeSamples) {
+      const next = new Map<number, UsdValue>();
+      let changed = false;
+      for (const [time, sample] of timeSamples) {
+        const anchoredSample = anchorValue(sample, anchor);
+        if (anchoredSample !== sample) changed = true;
+        next.set(time, anchoredSample);
+      }
+      if (changed) timeSamples = next;
+    }
+    if (value === prop.value && timeSamples === prop.timeSamples) return prop;
+    return {
+      ...prop,
+      ...(value !== undefined ? { value } : {}),
+      ...(timeSamples ? { timeSamples } : {}),
+    };
+  });
+}
+
+/** An `asset` / `asset[]` value anchored; anything else comes back untouched. */
+function anchorValue(value: UsdValue, anchor: AssetAnchor): UsdValue {
+  if (value instanceof AssetPath) return anchor(value);
+  if (Array.isArray(value) && value[0] instanceof AssetPath) {
+    return mapChanged(value as UsdValue[], (v) => (v instanceof AssetPath ? anchor(v) : v));
+  }
+  return value;
+}
+
+/** `items.map(fn)`, but the same array back when nothing changed. */
+function mapChanged<T>(items: T[], fn: (item: T) => T): T[] {
+  let out: T[] | undefined;
+  for (const [i, item] of items.entries()) {
+    const next = fn(item);
+    if (next === item) continue;
+    out ??= items.slice();
+    out[i] = next;
+  }
+  return out ?? items;
 }
 
 // --- path remapping (rebase a referenced subtree into a new namespace) -----

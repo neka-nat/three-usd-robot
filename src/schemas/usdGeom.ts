@@ -38,6 +38,11 @@ export function isBasisCurves(prim: Prim): boolean {
   return prim.GetTypeName() === "BasisCurves";
 }
 
+/** True for a `PointInstancer`: copies of the prims its `prototypes` point to. */
+export function isPointInstancer(prim: Prim): boolean {
+  return prim.GetTypeName() === "PointInstancer";
+}
+
 /** Point/curve/patch schemas recognized but not renderable yet (skipped with a warning). */
 const UNSUPPORTED_GPRIM_TYPES: ReadonlySet<string> = new Set([
   "NurbsCurves",
@@ -51,11 +56,17 @@ export function isUnsupportedGprim(prim: Prim): boolean {
 }
 
 /**
- * True for any gprim the runtime can render: a `Mesh`, a parametric solid,
- * a `Points` cloud, or a `BasisCurves` batch.
+ * True for any prim the runtime can render: a `Mesh`, a parametric solid,
+ * a `Points` cloud, a `BasisCurves` batch, or a `PointInstancer`.
  */
 export function isRenderableGprim(prim: Prim): boolean {
-  return isMesh(prim) || isSolidGprim(prim) || isPoints(prim) || isBasisCurves(prim);
+  return (
+    isMesh(prim) ||
+    isSolidGprim(prim) ||
+    isPoints(prim) ||
+    isBasisCurves(prim) ||
+    isPointInstancer(prim)
+  );
 }
 
 /** `UsdGeomImageable.purpose` token; defaults to `"default"`. */
@@ -124,19 +135,30 @@ export function* iterDescendants(prim: Prim): Generator<Prim> {
   }
 }
 
+/**
+ * {@link iterDescendants} without the prims below a `PointInstancer`: those are
+ * its prototypes, which only draw where it puts them.
+ */
+export function* iterDrawnDescendants(prim: Prim): Generator<Prim> {
+  for (const child of prim.GetChildren()) {
+    yield child;
+    if (!isPointInstancer(child)) yield* iterDrawnDescendants(child);
+  }
+}
+
 /** Collect the prim paths of all Mesh descendants of a link prim. */
 export function gatherMeshDescendants(prim: Prim): string[] {
   const paths: string[] = [];
-  for (const d of iterDescendants(prim)) {
+  for (const d of iterDrawnDescendants(prim)) {
     if (isMesh(d)) paths.push(d.GetPath());
   }
   return paths;
 }
 
-/** Collect the prim paths of all renderable gprim descendants (meshes + solids). */
+/** Collect the prim paths of all descendants that the runtime can render. */
 export function gatherGprimDescendants(prim: Prim): string[] {
   const paths: string[] = [];
-  for (const d of iterDescendants(prim)) {
+  for (const d of iterDrawnDescendants(prim)) {
     if (isRenderableGprim(d)) paths.push(d.GetPath());
   }
   return paths;

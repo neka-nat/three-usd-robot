@@ -9,6 +9,7 @@
  * SDK-class compiler).
  */
 
+import type { Texture } from "three";
 import * as TSL from "three/tsl";
 import { MeshPhysicalNodeMaterial } from "three/webgpu";
 import { findBoundSurfaceShader } from "../three/MaterialBinding.js";
@@ -83,13 +84,24 @@ export function buildStandardSurfaceNodeMaterial(
   shader: Prim,
   textureProvider?: TextureProvider,
 ): MeshPhysicalNodeMaterial {
+  const textures: Texture[] = [];
   const ctx: BuildContext = {
     stage: shader.GetStage(),
-    textures: textureProvider,
+    textures:
+      textureProvider &&
+      ((path, options) => {
+        const texture = textureProvider(path, options);
+        if (texture) textures.push(texture);
+        return texture;
+      }),
     cache: new Map(),
   };
   const input = (name: string) => inputValue(shader, name, ctx, 0);
   const material = new MeshPhysicalNodeMaterial();
+  // They sit inside the node graph, where nothing else would find them.
+  material.addEventListener("dispose", () => {
+    for (const texture of textures) texture.dispose();
+  });
 
   // `base × base_color` → color (nodedef default base_color is 0.8 gray).
   const base = input("base");
@@ -554,6 +566,7 @@ function imageValue(
   }
   const texture = ctx.textures(rt.path, {
     colorSpace: type.startsWith("color") ? "srgb" : "linear",
+    ...(rt.resolvedPath !== undefined ? { resolvedPath: rt.resolvedPath } : {}),
     ...(rt.wrapS ? { wrapS: rt.wrapS } : {}),
     ...(rt.wrapT ? { wrapT: rt.wrapT } : {}),
     ...(rt.transform ? { transform: rt.transform } : {}),

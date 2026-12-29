@@ -18,6 +18,7 @@ import type { Stage } from "../usd/Stage.js";
 import type { UsdBoundCamera } from "./CameraBinding.js";
 import { JointObject } from "./JointObject.js";
 import { LinkObject } from "./LinkObject.js";
+import { texturesOf } from "./TexelMath.js";
 
 /** Target world up-axis: normalize to Y-up / Z-up, or keep the authored orientation. */
 export type WorldUpAxis = "Y" | "Z" | "keep";
@@ -162,6 +163,12 @@ export class ThreeUsdRobot extends THREE.Object3D {
    */
   assetContext?: { resolver: AssetResolver; baseUrl: string };
   /**
+   * Resolves once every material texture has loaded or failed (M39) — wait for
+   * it before a screenshot or a baked environment. The robot itself is usable
+   * before that.
+   */
+  texturesReady: Promise<void> = Promise.resolve();
+  /**
    * The intensity multiplier resolved at load — the loader's
    * `lightIntensityScale`, with `"auto"` decided against the stage's authored
    * emissions (`0.001` for photometric Omniverse-style stages, else `1`).
@@ -230,7 +237,7 @@ export class ThreeUsdRobot extends THREE.Object3D {
     this.attachTreeEdges();
     this.attachIsolatedLinks();
     this.registerMimicFollowers();
-    this.applyStageNormalization(robot, options);
+    this.worldUp = this.applyStageNormalization(robot, options);
     if (options.applyInitialPose ?? true) this.applyInitialPose(robot);
     this.propagateAllMimic();
 
@@ -244,8 +251,14 @@ export class ThreeUsdRobot extends THREE.Object3D {
       : null;
   }
 
-  /** Orient (authored upAxis → target world up) and scale (metersPerUnit × unitScale) the root. */
-  private applyStageNormalization(robot: RobotDescription, options: ThreeUsdRobotOptions): void {
+  /**
+   * Orient (authored upAxis → target world up) and scale (metersPerUnit × unitScale) the root.
+   * Returns the world up axis it arrives at.
+   */
+  private applyStageNormalization(
+    robot: RobotDescription,
+    options: ThreeUsdRobotOptions,
+  ): "Y" | "Z" {
     const scale = (robot.metersPerUnit || 1) * (options.unitScale ?? 1);
     if (scale !== 1) this.scale.setScalar(scale);
 
@@ -255,10 +268,12 @@ export class ThreeUsdRobot extends THREE.Object3D {
     if (options.worldUp) {
       if (options.worldUp === "Y" && robot.upAxis === "Z") rotateX(-Math.PI / 2);
       else if (options.worldUp === "Z" && robot.upAxis === "Y") rotateX(Math.PI / 2);
-      return; // matching axis or "keep": leave as authored
+      return options.worldUp === "keep" ? robot.upAxis : options.worldUp;
     }
     const conv = options.upAxisConversion ?? "none";
-    if (conv === "Z" || (conv === "auto" && robot.upAxis === "Z")) rotateX(-Math.PI / 2);
+    if (conv !== "Z" && (conv !== "auto" || robot.upAxis !== "Z")) return robot.upAxis;
+    rotateX(-Math.PI / 2);
+    return "Y";
   }
 
   /** Apply each joint's authored initial value, if any. */
@@ -887,6 +902,9 @@ export class ThreeUsdRobot extends THREE.Object3D {
     return this.robot.upAxis;
   }
 
+  /** The scene axis that the stage's up axis points along: which way is up around this robot. */
+  readonly worldUp: "Y" | "Z";
+
   /** Authored stage scale in meters per unit (already applied to the root). */
   get metersPerUnit(): number {
     return this.robot.metersPerUnit;
@@ -964,10 +982,7 @@ export class ThreeUsdRobot extends THREE.Object3D {
     this._showJointAxes = v;
     if (v && this.jointAxesHelpers.length === 0) {
       for (const joint of this.jointObjects.values()) {
-        const h = new THREE.AxesHelper(this.helperSize);
-        h.name = `${joint.jointName}:axes`;
-        joint.add(h);
-        this.jointAxesHelpers.push(h);
+        this.jointAxesHelpers.push(this.addAxes(joint, `${joint.jointName}:axes`));
       }
     }
     for (const h of this.jointAxesHelpers) h.visible = v;
@@ -980,13 +995,46 @@ export class ThreeUsdRobot extends THREE.Object3D {
     this._showLinkFrames = v;
     if (v && this.linkFrameHelpers.length === 0) {
       for (const link of this.linkObjects.values()) {
-        const h = new THREE.AxesHelper(this.helperSize);
-        h.name = `${link.linkName}:frame`;
-        link.add(h);
-        this.linkFrameHelpers.push(h);
+        this.linkFrameHelpers.push(this.addAxes(link, `${link.linkName}:frame`));
       }
     }
     for (const h of this.linkFrameHelpers) h.visible = v;
+  }
+
+  /**
+   * Free what the robot holds on the GPU (M39): geometries, materials and their
+   * textures, instances, shadow maps. Removing it from the scene does not, and
+   * the images of one SimReady asset can take a gigabyte. Images still to come
+   * are not loaded any more. A ghost leaves the geometry it shares alone.
+   */
+  override dispose(): void {
+    const materials = new Set<THREE.Material>();
+    const parts: THREE.Object3D[] = [];
+    this.traverse((object) => object !== this && parts.push(object));
+    for (const part of parts) {
+      const { geometry, material } = part as Partial<THREE.Mesh>;
+      if (part.userData.kind !== "ghost") geometry?.dispose();
+      for (const each of [material ?? []].flat()) materials.add(each);
+      // Lights and instanced meshes hold buffers of their own.
+      (part as { dispose?: () => void }).dispose?.();
+    }
+    for (const material of materials) {
+      for (const texture of texturesOf(material)) texture.dispose();
+      material.dispose();
+    }
+    super.dispose?.(); // fires the event, but older releases have no base method
+    if (Number(THREE.REVISION) < 186) this.dispatchEvent({ type: "dispose" });
+  }
+
+  /** Axes of `helperSize` stage units on `parent`, whatever scale it carries itself. */
+  private addAxes(parent: THREE.Object3D, name: string): THREE.AxesHelper {
+    const axes = new THREE.AxesHelper(this.helperSize);
+    axes.name = name;
+    const scale = parent.getWorldScale(new THREE.Vector3());
+    const root = this.getWorldScale(new THREE.Vector3());
+    axes.scale.set(root.x / scale.x || 1, root.y / scale.y || 1, root.z / scale.z || 1);
+    parent.add(axes);
+    return axes;
   }
 
   private setKindVisibility(kind: string, visible: boolean): void {

@@ -36,6 +36,7 @@ new ThreeUsdRobotLoader(); // default: "Y" — upright in a stock three.js scene
 new ThreeUsdRobotLoader({ worldUp: "Z" }); // robotics-style Z-up world
 new ThreeUsdRobotLoader({ worldUp: "keep" }); // leave the authored orientation
 
+robot.worldUp; // which way is up in your world now ("Y" | "Z")
 robot.upAxis; // authored stage value ("Y" | "Z"), independent of normalization
 robot.metersPerUnit; // authored stage scale (already applied to the root)
 ```
@@ -191,6 +192,60 @@ Loading a whole cell rather than a bare robot? Pass
 articulation at all** — a plain static USD scene — is detected and rendered as
 scene geometry automatically, with the same unit / up-axis normalization; pass
 `loadSceneGeometry: false` to opt out.
+
+A `PointInstancer` — bolts, boxes on a shelf, the same part a thousand times —
+becomes one `InstancedMesh` per gprim of its prototypes (M42), with
+`orientations(f)`, `scales`, `invisibleIds` and `inactiveIds` applied. Its copies
+are not prims, so picking one yields the path of the instancer.
+
+As in USD, prims with `active = false` and `class` prims are not drawn. Concave
+polygons, `leftHanded` meshes, and normals per face or per mesh come out right.
+
+## Fewer draw calls
+
+Each prim costs a draw call per camera and per shadow map, and a cell is made of
+hundreds that share a handful of looks. `MergedMeshes` (M41) draws those together:
+one set of meshes for the scenery, and one for each link, which goes on following
+its joint.
+
+```ts
+import { MergedMeshes } from "three-usd-robot/helpers";
+
+const merged = new MergedMeshes(robot);
+
+merged.release(pallet); // draws itself again: move it, recolor it, …
+merged.absorb(pallet); // back into the merged meshes, where it is now
+merged.update(); // after moving or hiding prims in place
+merged.dispose(); // everything draws itself again
+```
+
+| | Draw calls | Frame (WebGL, RTX 4090 Laptop) |
+| --- | --- | --- |
+| Demo cell | 2,288 → 378 | 7.2 → 4.8 ms |
+| Isaac's `Simple_Warehouse` | 771 → 92 | 6.5 → 4.7 ms |
+
+The prims keep their objects and are only skipped when drawing, so picking, tree
+views and the USD export work as before. The
+[highlight helpers](#link-highlighting--ghosts) know about it: a tinted link draws
+itself until it is restored. Transparent and hidden meshes, collision shapes and
+`InstancedMesh`es stay as they are. The copies take about as much memory as the
+vertex data they stand for. Objects that move all the time by themselves belong
+in `exclude`.
+
+## Discarding a robot
+
+Three.js keeps geometries, materials and textures on the GPU after an object has
+left the scene, and the images of one SimReady asset can take a gigabyte. When a
+robot is not needed any more, free them:
+
+```ts
+robot.removeFromParent();
+robot.dispose(); // geometries, materials, textures, instances, shadow maps
+```
+
+Images that have not been requested yet are then left out. A ghost keeps the
+geometry it shares with its robot. The environment that `applyUsdEnvironment`
+installed belongs to the scene: dispose of the `texture` it returned.
 
 ## Lights (UsdLux)
 

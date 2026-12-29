@@ -507,15 +507,21 @@ export class CrateReader {
         const q = this.readFloat64s(off, 4);
         return new Quat(q[3]!, [q[0]!, q[1]!, q[2]!]);
       }
+      case CrateType.Quath: {
+        const q = this.readHalfs(off, 4);
+        return new Quat(q[3]!, [q[0]!, q[1]!, q[2]!]);
+      }
       case CrateType.Matrix4d:
         return new UsdMatrix(this.readFloat64s(off, 16), 4);
       case CrateType.Matrix3d:
         return new UsdMatrix(this.readFloat64s(off, 9), 3);
       case CrateType.TokenListOp:
       case CrateType.IntListOp:
-        return this.readListOp(off, "token");
+        return this.readListOp(off, (at) => this.readIndexVector(at, "token"));
       case CrateType.PathListOp:
-        return this.readListOp(off, "path");
+        return this.readListOp(off, (at) => this.readIndexVector(at, "path"));
+      case CrateType.Int64ListOp:
+        return this.readListOp(off, (at) => this.readInt64Vector(at));
       case CrateType.ReferenceListOp:
         return this.readArcListOp(off, true);
       case CrateType.PayloadListOp:
@@ -646,6 +652,14 @@ export class CrateReader {
         const out = new Array<Quat>(count);
         for (let i = 0; i < count; i++) {
           const q = this.readFloat64s(p + i * 32, 4);
+          out[i] = new Quat(q[3]!, [q[0]!, q[1]!, q[2]!]);
+        }
+        return out;
+      }
+      case CrateType.Quath: {
+        const out = new Array<Quat>(count);
+        for (let i = 0; i < count; i++) {
+          const q = this.readHalfs(p + i * 8, 4);
           out[i] = new Quat(q[3]!, [q[0]!, q[1]!, q[2]!]);
         }
         return out;
@@ -828,16 +842,27 @@ export class CrateReader {
     return { items, next: p };
   }
 
+  /** Read a `[u64 count][count × int64]` vector. */
+  private readInt64Vector(off: number): { items: number[]; next: number } {
+    const count = this.u64(off);
+    const items: number[] = [];
+    for (let i = 0; i < count; i++) items.push(Number(this.i64(off + 8 + i * 8)));
+    return { items, next: off + 8 + count * 8 };
+  }
+
   /** Read an SdfListOp; returns the effective (explicit ∪ prepended ∪ added ∪ appended) items. */
-  private readListOp(off: number, kind: "token" | "path"): string[] {
+  private readListOp<T>(
+    off: number,
+    readItems: (off: number) => { items: T[]; next: number },
+  ): T[] {
     const bits = this.bytes[off]!;
     let p = off + 1;
-    const explicit: string[] = [];
-    const prepended: string[] = [];
-    const added: string[] = [];
-    const appended: string[] = [];
-    const read = (target: string[]) => {
-      const r = this.readIndexVector(p, kind);
+    const explicit: T[] = [];
+    const prepended: T[] = [];
+    const added: T[] = [];
+    const appended: T[] = [];
+    const read = (target: T[]) => {
+      const r = readItems(p);
       target.push(...r.items);
       p = r.next;
     };

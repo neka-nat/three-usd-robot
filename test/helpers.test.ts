@@ -56,6 +56,41 @@ describe("display toggles", () => {
     });
     expect(count).toBe(robot.getLinkNames().length);
   });
+
+  it("keeps the axes the same size on links that carry a scale", async () => {
+    // Digital-twin props author their geometry in centimeters under a scaled link.
+    const scaled = await new ThreeUsdRobotLoader().parse(`#usda 1.0
+( defaultPrim = "Dolly" )
+def Xform "Dolly" (prepend apiSchemas = ["PhysicsArticulationRootAPI"])
+{
+    def Xform "base" (prepend apiSchemas = ["PhysicsRigidBodyAPI"])
+    {
+        double3 xformOp:scale = (100, 100, 100)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+    def Xform "wheel" (prepend apiSchemas = ["PhysicsRigidBodyAPI"])
+    {
+        double3 xformOp:scale = (100, 100, 100)
+        uniform token[] xformOpOrder = ["xformOp:scale"]
+    }
+    def PhysicsRevoluteJoint "axle"
+    {
+        rel physics:body0 = </Dolly/base>
+        rel physics:body1 = </Dolly/wheel>
+        uniform token physics:axis = "X"
+    }
+}`);
+    scaled.scale.setScalar(2); // the app's own scale still applies
+    scaled.showJointAxes = true;
+    scaled.showLinkFrames = true;
+    const sizes: number[] = [];
+    scaled.updateMatrixWorld(true);
+    scaled.traverse((o) => {
+      if (o instanceof THREE.AxesHelper) sizes.push(o.getWorldScale(new THREE.Vector3()).x);
+    });
+    expect(sizes).toHaveLength(3);
+    for (const size of sizes) expect(size).toBeCloseTo(2);
+  });
 });
 
 describe("helper classes", () => {

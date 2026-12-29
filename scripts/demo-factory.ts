@@ -58,7 +58,14 @@ const EXAMPLE_PUBLIC_DIRS = [
 // Material library — one UsdPreviewSurface per entry, shared by every prim
 // ---------------------------------------------------------------------------
 
-type MatDef = { color: number; metallic?: number; roughness?: number; emissive?: number };
+type MatDef = {
+  color: number;
+  metallic?: number;
+  roughness?: number;
+  emissive?: number;
+  /** Brightness of `emissive` (default 1). */
+  emission?: number;
+};
 
 const MATERIALS: Record<string, MatDef> = {
   concrete: { color: 0x8d8d88, roughness: 0.96 },
@@ -81,7 +88,7 @@ const MATERIALS: Record<string, MatDef> = {
   cabinet: { color: 0xacb3b8, metallic: 0.55, roughness: 0.36 },
   blueMachine: { color: 0x2f6fb5, metallic: 0.4, roughness: 0.4 },
   lampBody: { color: 0x7f868b, metallic: 0.6, roughness: 0.4 },
-  lampLit: { color: 0xf6f3e8, emissive: 0xfff0cc, roughness: 0.35 },
+  lampLit: { color: 0xf6f3e8, emissive: 0xfff4e2, emission: 6, roughness: 0.35 },
   signalRed: { color: 0x7d1b16, emissive: 0xd6392a, roughness: 0.5 },
   signalAmber: { color: 0x7d5510, emissive: 0xe09a1c, roughness: 0.5 },
   signalGreen: { color: 0x14562a, emissive: 0x35bd52, roughness: 0.5 },
@@ -226,7 +233,7 @@ function buildArm(): RobotBuilder {
       box("upper_arm_body", [0.18, 0.23, 0.42], [0, 0, 0.95], "robotOrange"),
       box("upper_arm_rib_l", [0.2, 0.04, 0.34], [0, 0.115, 0.95], "robotOrange"),
       box("upper_arm_rib_r", [0.2, 0.04, 0.34], [0, -0.115, 0.95], "robotOrange"),
-      cyl("elbow_housing", 0.095, 0.27, [0, 0, 1.16], "robotGray", "Y"),
+      cyl("elbow_housing", 0.095, 0.276, [0, 0, 1.16], "robotGray", "Y"), // 3 mm proud of the ribs
       box("upper_arm_cable", [0.055, 0.055, 0.3], [-0.105, 0, 0.95], "darkSteel"),
     ],
     collisions: [box("upper_arm_col", [0.2, 0.24, 0.48], [0, 0, 0.95], "robotOrange")],
@@ -843,18 +850,22 @@ function buildWorkbench(): void {
   });
 }
 
+/** Overhead luminaires: the size of the lit panel and where each one hangs. */
+const LAMP = { width: 1.5, height: 0.32 };
+const LAMPS = [
+  [-1.3, 1.5],
+  [1.6, 1.5],
+  [-1.3, -1.4],
+  [1.6, -1.4],
+] as const;
+
 /** Overhead luminaires and wall cable trays. */
 function buildServices(): void {
   const visuals: THREE.Mesh[] = [];
-  for (const [i, [x, y]] of ([
-    [-1.3, 1.5],
-    [1.6, 1.5],
-    [-1.3, -1.4],
-    [1.6, -1.4],
-  ] as const).entries()) {
+  for (const [i, [x, y]] of LAMPS.entries()) {
     visuals.push(
       // The lit panel is wider than the housing so it reads as a lamp from above.
-      box(`lamp_${i}_tube`, [1.5, 0.32, 0.05], [x, y, 2.79], "lampLit"),
+      box(`lamp_${i}_tube`, [LAMP.width, LAMP.height, 0.05], [x, y, 2.79], "lampLit"),
       box(`lamp_${i}_body`, [1.56, 0.24, 0.1], [x, y, 2.86], "lampBody"),
       box(`lamp_${i}_end_a`, [0.06, 0.32, 0.12], [x - 0.75, y, 2.83], "lampBody"),
       box(`lamp_${i}_end_b`, [0.06, 0.32, 0.12], [x + 0.75, y, 2.83], "lampBody"),
@@ -1011,7 +1022,7 @@ function looksPrim(): PrimSpec {
       attr("inputs:roughness", "float", def.roughness ?? 0.5),
     ];
     if (def.emissive !== undefined) {
-      const e = new THREE.Color(def.emissive);
+      const e = new THREE.Color(def.emissive).multiplyScalar(def.emission ?? 1);
       shaderProps.push(attr("inputs:emissiveColor", "color3f", [e.r, e.g, e.b]));
     }
     shaderProps.push(attr("outputs:surface", "token", undefined));
@@ -1142,9 +1153,11 @@ const machinePrims = machines.map(({ builder, options }) => {
 
 /**
  * `UsdLux` lights so the stage opens lit in Isaac Sim / usdview rather than
- * relying on a viewport camera light. The distant light matches the key light
- * the preview renderer uses (≈48° above the south-west).
+ * relying on a viewport camera light: a panel under each luminaire, daylight
+ * from the open sides, and a key light from the direction the preview renderer
+ * uses (≈48° above the south-west). Most of the light comes from the lamps.
  */
+const LAMP_NITS = 12000;
 const lights: PrimSpec = {
   specifier: "def",
   typeName: "Xform",
@@ -1158,7 +1171,7 @@ const lights: PrimSpec = {
       name: "domeLight",
       metadata: {},
       properties: [
-        attr("inputs:intensity", "float", 500),
+        attr("inputs:intensity", "float", 300),
         attr("inputs:color", "color3f", [0.86, 0.9, 1.0]),
         uniformToken("inputs:texture:format", "latlong"),
       ],
@@ -1171,7 +1184,7 @@ const lights: PrimSpec = {
       name: "keyLight",
       metadata: {},
       properties: [
-        attr("inputs:intensity", "float", 2200),
+        attr("inputs:intensity", "float", 1200),
         attr("inputs:angle", "float", 1.2),
         attr("inputs:color", "color3f", [1.0, 0.96, 0.9]),
         attr("xformOp:rotateXYZ", "float3", [39.6, 0, -35.4]),
@@ -1180,6 +1193,24 @@ const lights: PrimSpec = {
       children: [],
       line: 0,
     },
+    ...LAMPS.map(
+      ([x, y], i): PrimSpec => ({
+        specifier: "def",
+        typeName: "RectLight", // shines along its -Z: down
+        name: `lamp_${i}`,
+        metadata: {},
+        properties: [
+          attr("inputs:intensity", "float", LAMP_NITS),
+          attr("inputs:color", "color3f", [1.0, 0.97, 0.91]),
+          attr("inputs:width", "float", LAMP.width),
+          attr("inputs:height", "float", LAMP.height),
+          attr("xformOp:translate", "double3", [x, y, 2.76]), // just below the panel
+          arrayAttr("xformOpOrder", "token", ["xformOp:translate"], "uniform"),
+        ],
+        children: [],
+        line: 0,
+      }),
+    ),
   ],
   line: 0,
 };

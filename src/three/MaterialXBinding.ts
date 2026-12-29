@@ -20,6 +20,7 @@ import type {
   TextureTransform,
   TextureWrap,
 } from "./MaterialBinding.js";
+import { colorSpaceOf, resolvedAsset } from "./textureValues.js";
 
 /** The Autodesk standard-surface MaterialX nodedef. */
 export const MTLX_STANDARD_SURFACE = "ND_standard_surface_surfaceshader";
@@ -199,7 +200,9 @@ const MTLX_WRAP: Record<string, TextureWrap> = {
 export function readMtlxImage(node: Prim, tiled: boolean): ResolvedTexture | undefined {
   const file = node.GetAttribute("inputs:file").Get();
   if (!(file instanceof AssetPath) || !file.path) return undefined;
-  const texture: ResolvedTexture = { path: file.path };
+  const texture = resolvedAsset(file);
+  const colorSpace = colorSpaceOf(node.GetAttribute("inputs:file"));
+  if (colorSpace) texture.sourceColorSpace = colorSpace;
   if (tiled) {
     // `tiledimage` repeats by construction; uvtiling/uvoffset are the transform.
     texture.wrapS = "repeat";

@@ -15,6 +15,9 @@
  * });
  * ```
  *
+ * `registerRtxToneMapping` brings the `"RTX"` tone curve of
+ * `three-usd-robot/rendering` to `WebGPURenderer` (M40).
+ *
  * The `three/webgpu` / `three/tsl` dependencies live in this entry alone —
  * the WebGL core bundles never import them (verified at build time).
  */
@@ -25,3 +28,4 @@ export {
   createMaterialXNodeFactory,
   type MaterialXNodeFactoryOptions,
 } from "./nodes/materialXNodeFactory.js";
+export { registerRtxToneMapping } from "./nodes/rtxToneMapping.js";

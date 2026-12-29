@@ -85,8 +85,10 @@ export type LightDescription = {
   angle?: number;
   /** SphereLight `treatAsPoint`. */
   treatAsPoint?: boolean;
-  /** DomeLight / RectLight `texture:file` asset path (unresolved). */
+  /** DomeLight / RectLight `texture:file` asset path, as authored. */
   textureFile?: string;
+  /** Where `textureFile` points from the layer that authored it (M39). */
+  resolvedTextureFile?: string;
   /** DomeLight `texture:format` (`latlong`, `angular`, …). */
   textureFormat?: string;
   /** DomeLight_1 `poleAxis` (`scene` / `Y` / `Z`). */
@@ -145,8 +147,7 @@ export function readLightDescription(prim: Prim): LightDescription | null {
     case "rect": {
       desc.width = inputNumber(prim, "width") ?? 1;
       desc.height = inputNumber(prim, "height") ?? 1;
-      const file = inputAssetPath(prim, "texture:file");
-      if (file) desc.textureFile = file;
+      readTextureFile(prim, desc);
       break;
     }
     case "disk":
@@ -157,8 +158,7 @@ export function readLightDescription(prim: Prim): LightDescription | null {
       desc.length = inputNumber(prim, "length") ?? 1;
       break;
     case "dome": {
-      const file = inputAssetPath(prim, "texture:file");
-      if (file) desc.textureFile = file;
+      readTextureFile(prim, desc);
       const format = inputString(prim, "texture:format");
       if (format) desc.textureFormat = format;
       const poleAxis = inputString(prim, "poleAxis");
@@ -207,9 +207,11 @@ function inputVec3(prim: Prim, name: string): [number, number, number] | undefin
   return undefined;
 }
 
-function inputAssetPath(prim: Prim, name: string): string | undefined {
-  const v = inputValue(prim, name);
-  return v instanceof AssetPath && v.path ? v.path : undefined;
+function readTextureFile(prim: Prim, desc: LightDescription): void {
+  const file = inputValue(prim, "texture:file");
+  if (!(file instanceof AssetPath) || !file.path) return;
+  desc.textureFile = file.path;
+  if (file.resolvedPath !== undefined) desc.resolvedTextureFile = file.resolvedPath;
 }
 
 /**

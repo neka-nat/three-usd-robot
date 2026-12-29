@@ -10,10 +10,11 @@ import {
   writeUsdz,
 } from "three-usd-robot";
 import { UsdRobot } from "three-usd-robot/react";
+import { createFactoryEnvironment, FACTORY_KEY_INTENSITY } from "three-usd-robot/rendering";
 
 /** NVIDIA's public Isaac Sim asset CDN — no login, CORS-enabled. */
 const ISAAC_ROOT =
-  "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+  "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 
 const PRESETS: { label: string; url: string }[] = [
   { label: "Franka Panda", url: `${ISAAC_ROOT}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd` },
@@ -21,11 +22,17 @@ const PRESETS: { label: string; url: string }[] = [
     label: "Kawasaki RS007N + gripper",
     url: `${ISAAC_ROOT}/Isaac/Robots/Kawasaki/RS007N/rs007n_onrobot_rg2.usd`,
   },
-  { label: "Fanuc CRX-10iA/L", url: `${ISAAC_ROOT}/Isaac/Robots/Fanuc/CRX10IAL/crx10ial.usd` },
+  {
+    label: "Fanuc CRX-10iA (SimReady)",
+    url: `${ISAAC_ROOT}/Isaac/SimReady/OEMs/FANUC-CORPORATION/Crx10ia/NVIDIA/3.0.2/crx10ia.usda`,
+  },
   { label: "Shadow Hand", url: `${ISAAC_ROOT}/Isaac/Robots/ShadowRobot/ShadowHand/shadow_hand.usd` },
   { label: "Factory cell (local)", url: "/factory.usda" },
   { label: "Sample arm (local)", url: "/robot.usda" },
 ];
+
+/** Light and reflections of a factory hall: most robot assets bring no lights. */
+const factoryEnvironment = createFactoryEnvironment();
 
 // `?asset=<url>` loads any URL; `?isaac=<path under Isaac/>` uses the CDN above.
 const params = new URLSearchParams(location.search);
@@ -125,8 +132,8 @@ function App() {
     <>
       <Canvas camera={{ position: [3, 2, 3], near: 0.01, far: 1000 }}>
         <color attach="background" args={["#202024"]} />
-        <hemisphereLight intensity={1.2} groundColor="#404040" />
-        <directionalLight position={[3, 5, 2]} intensity={1.6} />
+        <primitive object={factoryEnvironment} attach="environment" />
+        <directionalLight position={[3, 5, 2]} intensity={FACTORY_KEY_INTENSITY} />
         <Grid infiniteGrid sectionColor="#444444" cellColor="#303030" fadeDistance={40} />
 
         <Suspense fallback={null}>

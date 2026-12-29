@@ -24,6 +24,10 @@ And test-assets/mtlx_materials.{usdc,usda} — the M21 MaterialX fixture:
 natively-authored ND_* networks (standard_surface constants, a tiledimage
 base_color, and the ND_UsdPreviewSurface compatibility shader).
 
+And test-assets/instancer.{usdc,usda} — the M42 `PointInstancer` fixture: half
+precision orientations, hidden and deactivated instances, a prototype kept in a
+class, and the transforms pxr computes for all of it (`expected:transforms`).
+
 Requires pxr (pip install usd-core). Run from the repo root:
     python3 scripts/make-crate-fixtures.py
 """
@@ -36,6 +40,8 @@ OUT_MDL_USDC = "test-assets/mdl_materials.usdc"
 OUT_MDL_USDA = "test-assets/mdl_materials.usda"
 OUT_MTLX_USDC = "test-assets/mtlx_materials.usdc"
 OUT_MTLX_USDA = "test-assets/mtlx_materials.usda"
+OUT_INSTANCER_USDC = "test-assets/instancer.usdc"
+OUT_INSTANCER_USDA = "test-assets/instancer.usda"
 
 
 def build(stage: Usd.Stage) -> None:
@@ -161,6 +167,7 @@ def build_mdl(stage: Usd.Stage) -> None:
         [
             ("diffuse_color_constant", Sdf.ValueTypeNames.Color3f, Gf.Vec3f(0.5, 0.1, 0.1)),
             ("metallic_constant", Sdf.ValueTypeNames.Float, 0.9),
+            ("enable_clearcoat", Sdf.ValueTypeNames.Bool, True),
             ("clearcoat_reflection_roughness", Sdf.ValueTypeNames.Float, 0.15),
         ],
     )
@@ -228,11 +235,60 @@ def build_mtlx(stage: Usd.Stage) -> None:
         UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(mat)
 
 
+def build_instancer(stage: Usd.Stage) -> None:
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    cell = UsdGeom.Xform.Define(stage, "/Cell")
+    stage.SetDefaultPrim(cell.GetPrim())
+
+    parts = UsdGeom.PointInstancer.Define(stage, "/Cell/Parts")
+    parts.AddTranslateOp().Set(Gf.Vec3d(0, 0, 1))
+
+    # A prototype below the instancer, with a transform of its own ...
+    bolt = UsdGeom.Xform.Define(stage, "/Cell/Parts/Prototypes/Bolt")
+    bolt.AddTranslateOp().Set(Gf.Vec3d(0, 0, 0.25))
+    bolt.AddScaleOp().Set(Gf.Vec3f(0.5))
+    head = UsdGeom.Cube.Define(stage, "/Cell/Parts/Prototypes/Bolt/head")
+    head.CreateSizeAttr(0.2)
+    head.AddTranslateOp().Set(Gf.Vec3d(0, 0, 0.6))
+    shaft = UsdGeom.Cylinder.Define(stage, "/Cell/Parts/Prototypes/Bolt/shaft")
+    shaft.CreateRadiusAttr(0.05)
+    shaft.CreateHeightAttr(1.0)
+
+    # ... and one in a class, which draws nowhere else.
+    stage.CreateClassPrim("/_Library")
+    UsdGeom.Sphere.Define(stage, "/_Library/Washer").CreateRadiusAttr(0.1)
+
+    parts.CreatePrototypesRel().SetTargets([bolt.GetPath(), "/_Library/Washer"])
+    parts.CreateProtoIndicesAttr([0, 1, 0, 0, 1, 0])
+    parts.CreatePositionsAttr([(i, 0.5 * i, 0) for i in range(6)])
+    parts.CreateOrientationsAttr(
+        [Gf.Quath(Gf.Rotation(Gf.Vec3d(1, 2, 3), 40.0 * i).GetQuat()) for i in range(6)]
+    )
+    parts.CreateScalesAttr([(1, 1, 1), (2, 2, 2), (1, 2, 3), (1, 1, 1), (1, 1, 1), (-1, 1, 1)])
+    parts.CreateIdsAttr([10, 11, 12, 13, 14, 15])
+    parts.CreateInvisibleIdsAttr([13])
+    parts.DeactivateId(14)
+
+    transforms = parts.ComputeInstanceTransformsAtTime(
+        Usd.TimeCode.Default(), Usd.TimeCode.Default()
+    )
+    parts.GetPrim().CreateAttribute(
+        "expected:transforms", Sdf.ValueTypeNames.Matrix4dArray, custom=True
+    ).Set(transforms)
+
+    # Removed in an editor: the prim stays in the file, deactivated.
+    removed = UsdGeom.Xform.Define(stage, "/Cell/Removed")
+    UsdGeom.Cube.Define(stage, "/Cell/Removed/box")
+    removed.GetPrim().SetActive(False)
+
+
 def main() -> None:
     for builder, paths in (
         (build, (OUT_USDC, OUT_USDA)),
         (build_mdl, (OUT_MDL_USDC, OUT_MDL_USDA)),
         (build_mtlx, (OUT_MTLX_USDC, OUT_MTLX_USDA)),
+        (build_instancer, (OUT_INSTANCER_USDC, OUT_INSTANCER_USDA)),
     ):
         stage = Usd.Stage.CreateInMemory()
         builder(stage)

@@ -2,7 +2,7 @@
  * WebXR viewer (M33 PoC): walk around a USD robot or cell at real scale.
  *
  * WebGL path only — three renders straight into the XR layer, so the usual
- * viewer defaults (`applyRenderDefaults`: ACES + soft shadows) apply directly;
+ * viewer defaults (`applyRenderDefaults`: tone curve + soft shadows) apply directly;
  * no post stack. The XR pieces come from `three-usd-robot/xr`: the origin
  * rig, controller-ray picking, and the grip binding of a TCP target handle.
  * While the handle is held, a demo IK (src/ik.ts) moves the arm after it; on
@@ -31,10 +31,16 @@ import { type KinematicNode, type ThreeUsdRobot, ThreeUsdRobotLoader } from "thr
 import {
   getLinkMeshes,
   highlightLink,
+  MergedMeshes,
   restoreAllLinkMaterials,
   restoreLinkMaterials,
 } from "three-usd-robot/helpers";
-import { applyRenderDefaults, applyUsdEnvironment } from "three-usd-robot/rendering";
+import {
+  applyRenderDefaults,
+  applyUsdEnvironment,
+  createFactoryEnvironment,
+  FACTORY_KEY_INTENSITY,
+} from "three-usd-robot/rendering";
 import {
   bindXrGrab,
   onXrInput,
@@ -59,11 +65,12 @@ import { TeachSession } from "./teach";
 // Parameters
 // ---------------------------------------------------------------------------
 
-const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 const PRESETS: Record<string, string> = {
   "Franka Panda (CDN)": `${ISAAC}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd`,
   "Kawasaki RS007N + gripper (CDN)": `${ISAAC}/Isaac/Robots/Kawasaki/RS007N/rs007n_onrobot_rg2.usd`,
-  "Factory cell (local)": "/factory.usda",
+  // The site has browsers keep `.usda` files for good (vercel.json): count up when the cell changes.
+  "Factory cell (local)": "/factory.usda?v=2",
   "Animated arm (local)": "/arm_anim.usda",
 };
 
@@ -96,7 +103,7 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.xr.enabled = true;
-applyRenderDefaults(renderer); // ACES tone mapping + soft shadow maps
+applyRenderDefaults(renderer, { toneMapping: "RTX" }); // Isaac Sim's tone curve + soft shadow maps
 document.body.appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
@@ -108,6 +115,12 @@ scene.add(rig);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
+const aim = new THREE.Matrix4();
+/** OrbitControls aims the camera at the target in world space; both live in the rig's space. */
+function updateControls() {
+  controls.update();
+  camera.quaternion.setFromRotationMatrix(aim.lookAt(camera.position, controls.target, camera.up));
+}
 
 // Controller visuals: the standard models on the grips, a ray on each target ray.
 const modelFactory = new XRControllerModelFactory();
@@ -127,13 +140,15 @@ for (const controller of rig.controllers) {
 // Lighting, floor, shadows (the inspector's rig, trimmed)
 // ---------------------------------------------------------------------------
 
+// For stages without lights: a factory hall as the environment, one key light for the shadow.
+const factoryEnvironment = createFactoryEnvironment({ up: worldUp });
 const fallbackLights = new THREE.Group();
 fallbackLights.name = "fallbackLights";
-fallbackLights.add(new THREE.HemisphereLight(0xffffff, 0x404040, 0.3));
-const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+const sun = new THREE.DirectionalLight(0xffffff, FACTORY_KEY_INTENSITY);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 4;
 fallbackLights.add(sun, sun.target);
 scene.add(fallbackLights);
 
@@ -153,8 +168,8 @@ if (worldUp === "Z") grid.rotation.x = Math.PI / 2;
 grid.position.addScaledVector(UP, -0.001);
 scene.add(grid);
 
-let roomEnvironment: THREE.Texture | null = null;
 function resetEnvironment() {
+  if (scene.environment !== factoryEnvironment) scene.environment?.dispose();
   scene.environment = null;
   scene.background = new THREE.Color(0x202024);
 }
@@ -173,15 +188,6 @@ const status = document.getElementById("status") as HTMLDivElement;
 const setStatus = (text: string) => {
   status.textContent = text;
 };
-
-function dispose(object: THREE.Object3D) {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    mesh.geometry.dispose();
-    for (const m of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) m.dispose();
-  });
-}
 
 /** Fit the fallback sun, pick the XR stand point, and frame the desktop camera. */
 function frame(object: THREE.Object3D) {
@@ -203,7 +209,7 @@ function frame(object: THREE.Object3D) {
   const eye = center.clone().add(horizontal(1, 1).setLength(radius * 2.5)).addScaledVector(UP, radius * 0.8);
   camera.position.copy(rig.worldToLocal(eye));
   controls.target.copy(rig.worldToLocal(center.clone()));
-  controls.update();
+  updateControls();
 
   sun.position.copy(center).add(horizontal(1, 0.7).setLength(radius * 2)).addScaledVector(UP, radius * 3);
   sun.target.position.copy(center);
@@ -223,13 +229,19 @@ async function load(url: string) {
   clearHighlights();
   timeRange = null;
   try {
-    const next = await new ThreeUsdRobotLoader({ loadSceneGeometry: true, worldUp }).loadAsync(url);
-    if (robot) {
-      scene.remove(robot);
-      dispose(robot);
-    }
+    // One shadow map per lamp is more than a headset has time for: the key light's has to do.
+    const loader = new ThreeUsdRobotLoader({
+      loadSceneGeometry: true,
+      areaLightShadows: false,
+      worldUp,
+    });
+    const next = await loader.loadAsync(url);
+    robot?.removeFromParent();
+    robot?.dispose();
     robot = next;
     scene.add(next);
+    // Draw calls are what a headset runs out of first: draw prims that look alike together.
+    new MergedMeshes(next);
     frame(next);
     setupTcpHandle(next, viewpoint.radius);
     teach?.dispose();
@@ -257,17 +269,14 @@ async function load(url: string) {
     const text = `${next.robot.name} — ${next.getLinkNames().length} links, ${next.getJointNames().length} joints${lightNote} · ${worldUp}-up`;
     setStatus(text);
 
-    // DomeLight → IBL (+ background); stages without a dome get the RoomEnvironment
-    // for reflections but keep the dark backdrop (a white box is harsh in a headset).
+    // DomeLight → IBL (+ background); stages without a dome get the factory hall
+    // for light and reflections but keep the dark backdrop.
     resetEnvironment();
-    const env = await applyUsdEnvironment(next, scene, {
+    await applyUsdEnvironment(next, scene, {
       background: next.domeLights.length > 0,
-      fallback: roomEnvironment ?? "room",
-      fallbackIntensity: 0.8,
-      renderer,
+      fallback: factoryEnvironment,
       onWarn: (m) => console.warn(`[three-usd-robot] ${m}`),
     });
-    if (env?.source === "room") roomEnvironment = env.texture;
     if (robot !== next) return; // switched assets while the HDRI streamed in
 
     timeRange = next.getTimeRange();
@@ -690,7 +699,7 @@ function renderFrame() {
     }
     statsLabel.billboard(camera);
   } else {
-    controls.update();
+    updateControls();
   }
 
   updateStatsHud(now);

@@ -34,7 +34,11 @@ import * as THREE from "three";
 import type { ThreeUsdRobot } from "three-usd-robot";
 import { highlightLink, restoreAllLinkMaterials } from "three-usd-robot/helpers";
 import { UsdRobot } from "three-usd-robot/react";
-import { applyRenderDefaults } from "three-usd-robot/rendering";
+import {
+  applyRenderDefaults,
+  createFactoryEnvironment,
+  FACTORY_KEY_INTENSITY,
+} from "three-usd-robot/rendering";
 import {
   type TcpTargetEvent,
   TcpTargetHandle,
@@ -54,7 +58,7 @@ import {
 // Parameters
 // ---------------------------------------------------------------------------
 
-const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 const PRESETS: Record<string, string> = {
   "Franka Panda (CDN)": `${ISAAC}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd`,
   "Factory cell (local)": "/factory.usda",
@@ -71,6 +75,8 @@ const animate = params.get("anim") !== "0";
 const WORLD_UP = "Z" as const;
 const UP = new THREE.Vector3(0, 0, 1);
 const GRAB_REACH = 0.2;
+/** Light and reflections of a factory hall, for stages without lights. */
+const factoryEnvironment = createFactoryEnvironment({ up: WORLD_UP });
 
 // `emulate: false` — the viewer installs IWER itself (see emulate.ts), so the
 // store never injects a second runtime (nor its DevUI) on localhost.
@@ -377,10 +383,10 @@ function App() {
           <RenderDefaults />
           <Origin />
           <color attach="background" args={["#202024"]} />
-          <hemisphereLight intensity={0.6} groundColor="#404040" />
+          <primitive object={factoryEnvironment} attach="environment" />
           <directionalLight
             position={[3, 2, 6]}
-            intensity={1.4}
+            intensity={FACTORY_KEY_INTENSITY}
             castShadow
             shadow-mapSize={[2048, 2048]}
             shadow-normalBias={0.02}

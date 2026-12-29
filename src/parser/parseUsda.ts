@@ -41,9 +41,11 @@ export function parseUsda(text: string): UsdaFile {
   // Optional layer metadata block immediately after the magic line.
   const metadata = r.is("lparen") ? parseMetadataBlock(r) : {};
 
-  const prims: PrimSpec[] = [];
+  let prims: PrimSpec[] = [];
   while (!r.atEnd()) {
-    prims.push(parsePrim(r));
+    const order = acceptReorder(r, "rootPrims");
+    if (order) prims = reorder(prims, order);
+    else prims.push(parsePrim(r));
   }
   return { version, metadata, prims };
 }
@@ -94,12 +96,18 @@ type Body = {
 /** Parse a prim/variant body (properties, child prims, variant sets) until `}`. */
 function parseBody(r: TokenReader): Body {
   const properties: PropertySpec[] = [];
-  const children: PrimSpec[] = [];
+  const parsed: PrimSpec[] = [];
   let variantSets: VariantSetMap | undefined;
+  let childOrder: string[] = [];
 
   while (!r.is("rbrace") && !r.atEnd()) {
-    if (r.is("ident") && SPECIFIERS.has(r.peek().value)) {
-      children.push(parsePrim(r));
+    const order = acceptReorder(r, "nameChildren");
+    if (order) {
+      childOrder = order;
+    } else if (acceptReorder(r, "properties")) {
+      // Property order carries no meaning here.
+    } else if (r.is("ident") && SPECIFIERS.has(r.peek().value)) {
+      parsed.push(parsePrim(r));
     } else if (r.isIdent("variantSet")) {
       const { setName, variants } = parseVariantSet(r);
       variantSets ??= {};
@@ -108,8 +116,44 @@ function parseBody(r: TokenReader): Body {
       properties.push(parseProperty(r));
     }
   }
+  const children = reorder(parsed, childOrder);
 
   return variantSets ? { properties, children, variantSets } : { properties, children };
+}
+
+/** Consume a `reorder <what> = ["a", "b"]` statement, or return `undefined`. */
+function acceptReorder(
+  r: TokenReader,
+  what: "rootPrims" | "nameChildren" | "properties",
+): string[] | undefined {
+  if (!r.isIdent("reorder") || !r.isIdent(what, 1)) return undefined;
+  r.next();
+  r.next();
+  r.expect("equals");
+  r.expect("lbracket");
+  const names: string[] = [];
+  while (r.is("string")) {
+    names.push(r.next().value);
+    if (!r.accept("comma")) break;
+  }
+  r.expect("rbracket");
+  return names;
+}
+
+/** Order prims as listed; each listed prim takes the unlisted ones after it along. */
+function reorder(prims: PrimSpec[], order: string[]): PrimSpec[] {
+  const listed = new Set(order);
+  const first: PrimSpec[] = [];
+  const runs = new Map<string, PrimSpec[]>();
+  let run = first;
+  for (const prim of prims) {
+    if (listed.has(prim.name)) {
+      run = [];
+      runs.set(prim.name, run);
+    }
+    run.push(prim);
+  }
+  return [...first, ...[...listed].flatMap((name) => runs.get(name) ?? [])];
 }
 
 /** Parse `variantSet "name" = { "variant" (meta)? { body } ... }`. */

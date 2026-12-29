@@ -12,8 +12,14 @@ import { crateToUsdaFile } from "../usd/crate/toUsdaFile.js";
 import { loadMdlModules } from "../usd/mdl/loadMdlModules.js";
 import { isZip, openUsdz } from "../usd/usdz.js";
 import { bindCameras } from "./CameraBinding.js";
-import { type AreaLightShadowOptions, bindLights } from "./LightBinding.js";
-import { type MaterialFactory, bindRobotMeshes, bindSceneMeshes } from "./MeshBinding.js";
+import { type AreaLightShadowOptions, bindLights, materialEmissionScale } from "./LightBinding.js";
+import type { SurfacePreference } from "./MaterialBinding.js";
+import {
+  type BuildGprimOptions,
+  type MaterialFactory,
+  bindRobotMeshes,
+  bindSceneMeshes,
+} from "./MeshBinding.js";
 import { createTextureProvider } from "./TextureBinding.js";
 import { ThreeUsdRobot, type ThreeUsdRobotOptions, type WorldUpAxis } from "./ThreeUsdRobot.js";
 
@@ -68,6 +74,19 @@ export type ThreeUsdRobotLoaderOptions = {
    * `16`; three clamps it to the device maximum). `1` disables it.
    */
   textureAnisotropy?: number;
+  /**
+   * Longest side a texture keeps, in pixels (M39, default `2048`). Larger
+   * images are scaled down while they decode: official SimReady assets ship
+   * 4096² maps, 85 MB of GPU memory each. `0` keeps every image as authored.
+   */
+  maxTextureSize?: number;
+  /**
+   * Which surface to read from a material that authors several (M39): `"mdl"`
+   * (default) shows what Omniverse shows, `"preview"` the
+   * `UsdPreviewSurface` most other tools use. A material that cannot be read
+   * one way still falls back to the other.
+   */
+  surfacePreference?: SurfacePreference;
   /**
    * Flag meshes `castShadow` / `receiveShadow` and configure light shadows per
    * `ShadowAPI` (M25, default `true`). Costs nothing until a renderer enables
@@ -265,60 +284,56 @@ export class ThreeUsdRobotLoader {
     const shadows = this.options.shadows ?? true;
     const onWarn = this.options.onWarn;
     if (loadVisuals || loadCollisions || loadScene) {
-      const anisotropy = this.options.textureAnisotropy;
+      const { textureAnisotropy, maxTextureSize, surfacePreference } = this.options;
+      const { curveTubes, materialFactory } = this.options;
+      const unload = new AbortController();
+      robot3d.addEventListener("dispose", () => unload.abort());
       const textureProvider =
         (this.options.loadTextures ?? true)
-          ? createTextureProvider(
-              resolver,
-              baseUrl,
-              onWarn,
-              anisotropy !== undefined ? { anisotropy } : {},
-            )
+          ? createTextureProvider(resolver, baseUrl, onWarn, {
+              signal: unload.signal,
+              ...(textureAnisotropy !== undefined ? { anisotropy: textureAnisotropy } : {}),
+              ...(maxTextureSize !== undefined ? { maxSize: maxTextureSize } : {}),
+            })
           : undefined;
-      const curveTubes = this.options.curveTubes ?? false;
-      const materialFactory = this.options.materialFactory;
       // Prefetch referenced `.mdl` modules (M20) — wrapper materials often
       // carry the whole look while the USD shader authors no inputs at all.
       const mdl = await loadMdlModules(stage, resolver, baseUrl);
+      const gprimOptions: BuildGprimOptions = {
+        materialCache: new Map(),
+        ...(textureProvider ? { textureProvider } : {}),
+        ...(curveTubes ? { curveTubes } : {}),
+        ...(onWarn ? { onWarn } : {}),
+        ...(mdl ? { mdl } : {}),
+        ...(surfacePreference ? { surfacePreference } : {}),
+        ...(materialFactory ? { materialFactory } : {}),
+        ...(shadows ? { shadows } : {}),
+      };
       if (loadVisuals || loadCollisions) {
-        bindRobotMeshes(stage, robot3d, robot, {
-          loadVisuals,
-          loadCollisions,
-          ...(textureProvider ? { textureProvider } : {}),
-          ...(curveTubes ? { curveTubes } : {}),
-          ...(onWarn ? { onWarn } : {}),
-          ...(mdl ? { mdl } : {}),
-          ...(materialFactory ? { materialFactory } : {}),
-          ...(shadows ? { shadows } : {}),
-        });
+        bindRobotMeshes(stage, robot3d, robot, { loadVisuals, loadCollisions, ...gprimOptions });
       }
-      if (loadScene) {
-        bindSceneMeshes(stage, robot3d, robot, {
-          ...(textureProvider ? { textureProvider } : {}),
-          ...(curveTubes ? { curveTubes } : {}),
-          ...(onWarn ? { onWarn } : {}),
-          ...(mdl ? { mdl } : {}),
-          ...(materialFactory ? { materialFactory } : {}),
-          ...(shadows ? { shadows } : {}),
-        });
-      }
+      if (loadScene) bindSceneMeshes(stage, robot3d, robot, gprimOptions);
+      if (textureProvider) robot3d.texturesReady = textureProvider.settled();
       this.warnUnsupportedGprims(stage);
     }
+    // Photometric emissive materials (Omniverse nits, M29) count toward the
+    // "auto" calibration and follow the resolved scale afterwards.
+    const emissive = photometricEmissives(robot3d);
+    const additionalEmissions = emissive.map((m) => m.emissiveIntensity);
+    const lightIntensityScale = this.options.lightIntensityScale ?? "auto";
+    let emissionScale = materialEmissionScale(lightIntensityScale, additionalEmissions);
     if (this.options.loadLights ?? true) {
-      // Photometric emissive materials (Omniverse nits, M29) count toward
-      // the "auto" calibration and follow the resolved scale afterwards.
-      const emissive = photometricEmissives(robot3d);
       // After mesh binding: lights anchor to the mirrored scenery groups and
       // shadow cameras fit the bound geometry (M25).
       const emitterModel = this.options.lightEmitterModel;
       const shadowFocus = this.options.shadowFocus;
       const bound = bindLights(stage, robot3d, {
-        lightIntensityScale: this.options.lightIntensityScale ?? "auto",
+        lightIntensityScale,
+        additionalEmissions,
         ...(shadows ? { shadows, areaLightShadows: this.options.areaLightShadows ?? true } : {}),
         ...(shadowFocus ? { shadowFocus } : {}),
         ...(onWarn ? { onWarn } : {}),
         ...(emitterModel ? { emitterModel } : {}),
-        additionalEmissions: emissive.map((m) => m.emissiveIntensity),
       });
       robot3d.lights = bound.lights;
       robot3d.domeLights = bound.domes;
@@ -326,10 +341,11 @@ export class ThreeUsdRobotLoader {
       // defaults to it so the dome environment stays in balance (M26).
       robot3d.lightIntensityScale = bound.appliedIntensityScale;
       robot3d.lightEmitterModel = bound.emitterModel;
-      for (const material of emissive) {
-        material.emissiveIntensity *= bound.appliedIntensityScale;
-        material.userData.emissiveIntensityScale = bound.appliedIntensityScale;
-      }
+      emissionScale = bound.appliedIntensityScale;
+    }
+    for (const material of emissive) {
+      material.emissiveIntensity *= emissionScale;
+      material.userData.emissiveIntensityScale = emissionScale;
     }
     if (this.options.loadCameras ?? true) {
       robot3d.cameras = bindCameras(stage, robot3d, {

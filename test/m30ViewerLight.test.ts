@@ -239,6 +239,39 @@ def Xform "World"
     expect(scene.background).toBeNull(); // backgrounds are for domes only
   });
 
+  it('installs the factory hall for fallback: "factory", without a renderer', async () => {
+    const robot = await new ThreeUsdRobotLoader().parse(ROBOT_ONLY);
+    const scene = new THREE.Scene();
+    const env = await applyUsdEnvironment(robot, scene, { fallback: "factory" });
+    expect(env?.source).toBe("factory");
+    expect(env?.intensity).toBe(1);
+    expect(scene.environment).toBe(env?.texture);
+    expect(env?.texture.mapping).toBe(THREE.EquirectangularReflectionMapping);
+  });
+
+  it("hangs the factory hall's lamps along the world's up axis", async () => {
+    const brightest = (texture: THREE.Texture | undefined): number => {
+      const { height, width, data } = texture?.image as { width: number; height: number } & {
+        data: Uint16Array;
+      };
+      let [best, row] = [0, 0];
+      for (let y = 0; y < height; y++) {
+        let sum = 0;
+        for (let x = 0; x < width; x++) {
+          sum += THREE.DataUtils.fromHalfFloat(data[(y * width + x) * 4]!);
+        }
+        if (sum > best) [best, row] = [sum, y];
+      }
+      return row / height; // 1 looks along +Y, 0.5 at the horizon of a Y-up scene
+    };
+    const factory = async (worldUp: "Y" | "Z") => {
+      const robot = await new ThreeUsdRobotLoader({ worldUp }).parse(ROBOT_ONLY);
+      return applyUsdEnvironment(robot, new THREE.Scene(), { fallback: "factory" });
+    };
+    expect(brightest((await factory("Y"))?.texture)).toBeGreaterThan(0.75);
+    expect(brightest((await factory("Z"))?.texture)).toBeLessThan(0.7);
+  });
+
   it('needs a renderer for fallback: "room" and says so', async () => {
     const robot = await new ThreeUsdRobotLoader().parse(ROBOT_ONLY);
     const scene = new THREE.Scene();

@@ -1,0 +1,10 @@
+{
+  "forklift": {"distance": 5.9, "lightness_rtx": [26, 43, 71], "lightness": [38, 50, 78], "warnings": 1},
+  "conveyor": {"distance": 3.2, "lightness_rtx": [14, 64, 100], "lightness": [6, 58, 94], "warnings": 1},
+  "compressor": {"distance": 3.5, "lightness_rtx": [31, 55, 75], "lightness": [34, 62, 80], "warnings": 1},
+  "guard": {"distance": 8.8, "lightness_rtx": [25, 35, 83], "lightness": [30, 60, 74], "warnings": 1},
+  "switchgear": {"distance": 2.8, "lightness_rtx": [35, 39, 44], "lightness": [37, 44, 45], "warnings": 1},
+  "crx10ia_l": {"distance": 4.5, "lightness_rtx": [89, 93, 96], "lightness": [68, 88, 96], "warnings": 2},
+  "ur10e": {"distance": 4.4, "lightness_rtx": [32, 65, 95], "lightness": [43, 74, 96], "warnings": 3},
+  "kr210": {"distance": 3.5, "lightness_rtx": [50, 81, 94], "lightness": [70, 85, 94], "warnings": 2}
+}

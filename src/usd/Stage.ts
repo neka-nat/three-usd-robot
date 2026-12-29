@@ -39,8 +39,11 @@ export class Stage {
     const path = parent.IsPseudoRoot() ? `/${spec.name}` : `${parent.GetPath()}/${spec.name}`;
     const prim = new Prim(this, spec, path, parent);
     this._byPath.set(path, prim);
-    parent._addChild(prim);
-    for (const child of spec.children) this.buildPrim(child, prim);
+    // As in USD: a deactivated prim has no children, and neither it nor a class
+    // is among the children of its parent. Both are still found by path.
+    const active = spec.metadata.active !== false;
+    if (active && spec.specifier !== "class") parent._addChild(prim);
+    if (active) for (const child of spec.children) this.buildPrim(child, prim);
   }
 
   GetRootLayer(): Layer {

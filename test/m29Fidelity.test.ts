@@ -115,7 +115,7 @@ describe("OmniPBR semantics (M29)", () => {
     expect(material).not.toBeInstanceOf(THREE.MeshPhysicalMaterial);
   });
 
-  it("folds albedo desaturation / brightness / add / tint into a constant albedo", () => {
+  it("gives a constant albedo the tint alone, as the OmniPBR module does (M39)", () => {
     const bound = resolve(
       omniPbr(`                color3f inputs:diffuse_color_constant = (0.8, 0.2, 0.2)
                 float inputs:albedo_desaturation = 0.5
@@ -123,37 +123,42 @@ describe("OmniPBR semantics (M29)", () => {
                 float inputs:albedo_add = 0.1
                 color3f inputs:diffuse_tint = (1, 1, 0.5)`),
     );
-    // luminance = 0.2126·0.8 + 0.7152·0.2 + 0.0722·0.2 = 0.32756
-    const lum = 0.32756;
-    const r = ((0.8 + (lum - 0.8) * 0.5) * 0.5 + 0.1) * 1;
-    const g = ((0.2 + (lum - 0.2) * 0.5) * 0.5 + 0.1) * 1;
-    const b = ((0.2 + (lum - 0.2) * 0.5) * 0.5 + 0.1) * 0.5;
-    expect(bound.color?.[0]).toBeCloseTo(r, 5);
-    expect(bound.color?.[1]).toBeCloseTo(g, 5);
-    expect(bound.color?.[2]).toBeCloseTo(b, 5);
+    expect(bound.color).toEqual([0.8, 0.2, 0.1]);
     expect(bound.tint).toBeUndefined();
+    expect(bound.colorTransform).toBeUndefined();
   });
 
-  it("keeps brightness × tint as a multiplier on textured albedo and reports add / desaturation", () => {
+  it("adjusts a textured albedo: tint is the color of a white texel, the rest is per texel (M39)", () => {
     const warnings: string[] = [];
     const usda = omniPbr(`                asset inputs:diffuse_texture = @albedo.png@
                 float inputs:albedo_brightness = 0.7
                 float inputs:albedo_add = 0.1
+                float inputs:albedo_desaturation = 0.25
                 color3f inputs:diffuse_tint = (1, 0.5, 1)`);
     const bound = resolve(usda, warnings);
-    expect(bound.tint?.[0]).toBeCloseTo(0.7, 6);
-    expect(bound.tint?.[1]).toBeCloseTo(0.35, 6);
-    expect(bound.tint?.[2]).toBeCloseTo(0.7, 6);
-    expect(warnings.some((w) => w.includes("albedo_add"))).toBe(true);
+    expect(bound.tint?.[0]).toBeCloseTo(0.8, 6);
+    expect(bound.tint?.[1]).toBeCloseTo(0.4, 6);
+    expect(bound.tint?.[2]).toBeCloseTo(0.8, 6);
+    expect(warnings).toEqual([]);
+
+    // tint × (matrix · texel + offset) reproduces the module's arithmetic.
+    const texel = [0.9, 0.3, 0.1];
+    const luminance = 0.2126 * 0.9 + 0.7152 * 0.3 + 0.0722 * 0.1;
+    const { matrix, offset } = bound.colorTransform!;
+    for (const [i, tint] of [1, 0.5, 1].entries()) {
+      const mixed = texel[i]! + (luminance - texel[i]!) * 0.25;
+      const row = matrix.slice(i * 3, i * 3 + 3).reduce((sum, m, j) => sum + m * texel[j]!, 0);
+      expect(bound.tint![i]! * (row + offset[i]!)).toBeCloseTo((mixed * 0.7 + 0.1) * tint, 6);
+    }
 
     const { material } = materialOf(usda);
     expect(material.map).toBeTruthy();
-    expect(material.color.r).toBeCloseTo(0.7, 6);
-    expect(material.color.g).toBeCloseTo(0.35, 6);
-    expect(material.color.b).toBeCloseTo(0.7, 6);
+    expect(material.color.r).toBeCloseTo(0.8, 6);
+    expect(material.color.g).toBeCloseTo(0.4, 6);
+    expect(material.color.b).toBeCloseTo(0.8, 6);
   });
 
-  it("uses a roughness / metallic map only when its influence rounds to 1", () => {
+  it("mixes a roughness / metallic map over the constant by its influence", () => {
     // Influence 1 with an authored constant: the map wins, factor 1.
     const full = resolve(
       omniPbr(`                asset inputs:reflectionroughness_texture = @rough.png@
@@ -162,6 +167,7 @@ describe("OmniPBR semantics (M29)", () => {
     );
     expect(full.roughnessTexture?.path).toBe("rough.png");
     expect(full.roughness).toBeUndefined();
+    expect(full.roughnessRange).toBeUndefined();
     const { material: fullMaterial } = materialOf(
       omniPbr(`                asset inputs:reflectionroughness_texture = @rough.png@
                 float inputs:reflection_roughness_constant = 0.5
@@ -182,28 +188,19 @@ describe("OmniPBR semantics (M29)", () => {
       true,
     );
 
-    // Fractional influences are approximated and reported.
-    const low: string[] = [];
-    const lowBound = resolve(
-      omniPbr(`                asset inputs:metallic_texture = @metal.png@
+    // Fractional influences: lerp(0.9, texel, 0.3) runs from 0.63 to 0.93 (M39).
+    const mixed: string[] = [];
+    const usda = omniPbr(`                asset inputs:metallic_texture = @metal.png@
                 float inputs:metallic_constant = 0.9
-                float inputs:metallic_texture_influence = 0.3`),
-      low,
-    );
-    expect(lowBound.metalnessTexture).toBeUndefined();
-    expect(lowBound.metalness).toBe(0.9);
-    expect(low.some((w) => w.includes("approximating as 0"))).toBe(true);
-
-    const high: string[] = [];
-    const highBound = resolve(
-      omniPbr(`                asset inputs:metallic_texture = @metal.png@
-                float inputs:metallic_constant = 0.9
-                float inputs:metallic_texture_influence = 0.7`),
-      high,
-    );
-    expect(highBound.metalnessTexture?.path).toBe("metal.png");
-    expect(highBound.metalness).toBeUndefined();
-    expect(high.some((w) => w.includes("approximating as 1"))).toBe(true);
+                float inputs:metallic_texture_influence = 0.3`);
+    const bound = resolve(usda, mixed);
+    expect(bound.metalnessTexture?.path).toBe("metal.png");
+    expect(bound.metalnessRange?.[0]).toBeCloseTo(0.63, 6);
+    expect(bound.metalnessRange?.[1]).toBeCloseTo(0.93, 6);
+    expect(mixed).toEqual([]);
+    const { material } = materialOf(usda);
+    expect(material.metalnessMap).toBeTruthy();
+    expect(material.metalness).toBeCloseTo(0.93, 6);
   });
 
   it("applies the influences to packed ORM maps and ao_to_diffuse to its AO channel", () => {
@@ -243,7 +240,7 @@ describe("OmniPBR semantics (M29)", () => {
     expect(weighted.aoMapIntensity).toBeCloseTo(0.6, 6);
   });
 
-  it("maps specular_level onto specularIntensity (0.5 ≙ three's default)", () => {
+  it("maps specular_level onto the weight of an 8 % layer (0.5 ≙ three's default)", () => {
     const matte = resolve(omniPbr("                float inputs:specular_level = 0"));
     expect(matte.specularIntensity).toBe(0);
     const { material } = materialOf(omniPbr("                float inputs:specular_level = 0"));
@@ -252,8 +249,11 @@ describe("OmniPBR semantics (M29)", () => {
 
     const stock = resolve(omniPbr("                float inputs:specular_level = 0.5"));
     expect(stock.specularIntensity).toBeUndefined();
+    expect(stock.ior).toBeUndefined();
     const bright = resolve(omniPbr("                float inputs:specular_level = 1"));
-    expect(bright.specularIntensity).toBeCloseTo(2, 6);
+    expect(bright.specularIntensity).toBe(1);
+    const reflectance = ((bright.ior! - 1) / (bright.ior! + 1)) ** 2;
+    expect(reflectance).toBeCloseTo(0.08, 6);
   });
 
   it("flips OmniPBR normal maps' green channel by default (DirectX) and honors bump_factor / flips", () => {
@@ -279,10 +279,11 @@ describe("OmniPBR semantics (M29)", () => {
     );
     expect(flippedU.normalScale).toEqual([-1, -1]);
 
-    // Clear-coat normal maps carry their own flags.
+    // Clear-coat normal maps have their own strength.
     const coat = resolve(
       omniPbr(
-        `                asset inputs:clearcoat_normalmap_texture = @coat_n.png@
+        `                bool inputs:enable_clearcoat = true
+                asset inputs:clearcoat_normalmap_texture = @coat_n.png@
                 float inputs:clearcoat_bump_factor = 0.5`,
         "OmniPBR_ClearCoat",
       ),
@@ -290,13 +291,13 @@ describe("OmniPBR semantics (M29)", () => {
     expect(coat.clearcoatNormalScale).toEqual([0.5, -0.5]);
   });
 
-  it("flags Omniverse emission as photometric radiance", () => {
+  it("reads Omniverse emission, stated in lux, as a photometric radiance", () => {
     const bound = resolve(
       omniPbr(`                bool inputs:enable_emission = true
                 color3f inputs:emissive_color = (0, 0.1, 1)
                 float inputs:emissive_intensity = 29000`),
     );
-    expect(bound.emissiveIntensity).toBe(29000);
+    expect(bound.emissiveIntensity).toBeCloseTo(29000 / Math.PI, 6);
     expect(bound.emissivePhotometric).toBe(true);
     const { material } = materialOf(
       omniPbr(`                bool inputs:enable_emission = true
@@ -414,7 +415,7 @@ describe("photometric emissive calibration (M29)", () => {
     );
     expect(robot.lightIntensityScale).toBe(0.001);
     const led = materialByMesh(robot, "led");
-    expect(led.emissiveIntensity).toBeCloseTo(29, 9);
+    expect(led.emissiveIntensity).toBeCloseTo(29 / Math.PI, 9);
     expect(led.userData.emissiveIntensityScale).toBe(0.001);
     // UsdPreviewSurface emission is a unitless multiplier and stays put.
     expect(materialByMesh(robot, "glow").emissiveIntensity).toBe(1);
@@ -425,13 +426,13 @@ describe("photometric emissive calibration (M29)", () => {
       emissiveStage(false, 100000),
     );
     expect(robot.lightIntensityScale).toBe(0.001);
-    expect(materialByMesh(robot, "led").emissiveIntensity).toBeCloseTo(100, 9);
+    expect(materialByMesh(robot, "led").emissiveIntensity).toBeCloseTo(100 / Math.PI, 9);
 
     const dim = await new ThreeUsdRobotLoader({ loadSceneGeometry: true }).parse(
       emissiveStage(false, 5),
     );
     expect(dim.lightIntensityScale).toBe(1);
-    expect(materialByMesh(dim, "led").emissiveIntensity).toBe(5);
+    expect(materialByMesh(dim, "led").emissiveIntensity).toBeCloseTo(5 / Math.PI, 9);
   });
 });
 

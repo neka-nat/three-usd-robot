@@ -11,6 +11,7 @@ import {
   crateToUsdaFile,
   resolveBoundMaterial,
 } from "../src/index.js";
+import type { TexelMathStandardMaterial } from "../src/three/TexelMath.js";
 
 // M19: material/shader fidelity — faceVarying/indexed primvars, physical
 // promotion, UV-set selection, colorspace, channel packing, OmniPBR extras,
@@ -258,7 +259,7 @@ describe("UV-set selection & colorspace (M19-3/4)", () => {
   });
 });
 
-describe("packed-channel diagnostics (M19-5)", () => {
+describe("packed channels (M19-5)", () => {
   const packed = (output: string) => `#usda 1.0
 def Xform "World"
 {
@@ -287,20 +288,28 @@ def Xform "World"
     }
 }`;
 
-  it("warns when a map's output channel disagrees with three.js sampling", () => {
-    const stage = stageOf(packed("r"));
+  const roughnessChannel = (output: string) => {
+    const stage = stageOf(packed(output));
     const warnings: string[] = [];
-    buildMeshMaterial(geomOf(stage), stage, undefined, undefined, (m) => warnings.push(m));
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain("outputs:r");
-    expect(warnings[0]).toContain("roughness");
+    const material = buildMeshMaterial(
+      geomOf(stage),
+      stage,
+      () => new THREE.Texture(),
+      undefined,
+      (m) => warnings.push(m),
+    ) as TexelMathStandardMaterial;
+    expect(warnings).toEqual([]);
+    expect(material.roughness).toBe(1);
+    return material.texelMath?.roughness?.select.toArray();
+  };
+
+  it("reads the connected channel where it is not the one three.js samples (M39)", () => {
+    expect(roughnessChannel("r")).toEqual([1, 0, 0, 0]);
+    expect(roughnessChannel("a")).toEqual([0, 0, 0, 1]);
   });
 
-  it("stays silent for the glTF ORM layout", () => {
-    const stage = stageOf(packed("g"));
-    const warnings: string[] = [];
-    buildMeshMaterial(geomOf(stage), stage, undefined, undefined, (m) => warnings.push(m));
-    expect(warnings).toHaveLength(0);
+  it("keeps three's own shader for the glTF ORM layout", () => {
+    expect(roughnessChannel("g")).toBeUndefined();
   });
 });
 
@@ -344,9 +353,10 @@ def Xform "World"
     const stage = stageOf(OMNI);
     const bound = resolveBoundMaterial(stage, geomOf(stage))!;
     expect(bound.colorTexture?.transform?.scale).toEqual([2, 2]);
-    expect(bound.emissiveIntensity).toBe(5);
+    // Lux in the asset, a radiance here.
+    expect(bound.emissiveIntensity).toBeCloseTo(5 / Math.PI, 9);
     const material = buildMeshMaterial(geomOf(stage), stage) as THREE.MeshStandardMaterial;
-    expect(material.emissiveIntensity).toBe(5);
+    expect(material.emissiveIntensity).toBeCloseTo(5 / Math.PI, 9);
   });
 });
 

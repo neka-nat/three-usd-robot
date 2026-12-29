@@ -164,6 +164,7 @@ export {
   isBasisCurves,
   isInvisible,
   isMesh,
+  isPointInstancer,
   isPoints,
   isRenderableGprim,
   isScope,
@@ -171,6 +172,7 @@ export {
   isUnsupportedGprim,
   isXform,
   iterDescendants,
+  iterDrawnDescendants,
 } from "./schemas/usdGeom.js";
 export {
   type CameraDescription,

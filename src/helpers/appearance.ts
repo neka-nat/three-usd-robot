@@ -10,6 +10,7 @@
 
 import * as THREE from "three";
 import { ThreeUsdRobot } from "../three/ThreeUsdRobot.js";
+import { refreshMerged } from "./MergedMeshes.js";
 
 /** Which meshes of a link an operation affects. */
 export type LinkMeshKind = "visual" | "collision" | "all";
@@ -78,6 +79,7 @@ export function highlightLink(
     mesh.material = Array.isArray(base)
       ? base.map((m) => tintClone(m, color, options))
       : tintClone(base, color, options);
+    refreshMerged(mesh);
   }
   return true;
 }
@@ -121,6 +123,7 @@ export function setLinkMaterial(
     if (!savedMaterials.has(mesh)) savedMaterials.set(mesh, mesh.material);
     disposeHighlightClones(mesh.material);
     mesh.material = material;
+    refreshMerged(mesh);
   }
   return true;
 }
@@ -133,6 +136,7 @@ export function restoreLinkMaterials(robot: ThreeUsdRobot, link: string): void {
     disposeHighlightClones(mesh.material);
     mesh.material = original;
     savedMaterials.delete(mesh);
+    refreshMerged(mesh);
   }
 }
 

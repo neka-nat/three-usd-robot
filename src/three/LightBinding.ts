@@ -55,7 +55,7 @@ export type BindLightsOptions = {
    */
   emitterModel?: "auto" | "radiance" | "point";
   /**
-   * Extra photometric emissions (e.g. OmniPBR `emissive_intensity` in nits)
+   * Extra photometric emissions in nits (e.g. of glowing OmniPBR materials)
    * that take part in the `"auto"` calibration decision alongside the lights.
    */
   additionalEmissions?: number[];
@@ -112,11 +112,17 @@ export type BoundLights = {
 
 /** Emissions above this read as photometric (nits/lux-style) authoring. */
 const AUTO_PHOTOMETRIC_THRESHOLD = 100;
+/** OmniPBR's default emission (40 lux) in nits: where only materials glow, it is photometric too. */
+const AUTO_PHOTOMETRIC_MATERIAL = 40 / Math.PI;
 /** The stage-wide multiplier `"auto"` applies to photometric authoring. */
 const AUTO_PHOTOMETRIC_SCALE = 0.001;
 
-/** True when the stage's emissions read as photometric authoring. */
+/**
+ * True when the stage's emissions read as photometric authoring. `extra` are
+ * the emissions of MDL materials.
+ */
 function isPhotometric(descriptions: LightDescription[], extra: number[]): boolean {
+  if (descriptions.length === 0) return extra.some((v) => v >= AUTO_PHOTOMETRIC_MATERIAL);
   const max = [...descriptions.map((d) => d.intensity), ...extra].reduce(
     (m, v) => Math.max(m, v),
     0,
@@ -128,6 +134,11 @@ function isPhotometric(descriptions: LightDescription[], extra: number[]): boole
 function resolveIntensityScale(option: number | "auto", photometric: boolean): number {
   if (option !== "auto") return option;
   return photometric ? AUTO_PHOTOMETRIC_SCALE : 1;
+}
+
+/** The multiplier for glowing materials when the stage's lights are not loaded (M39). */
+export function materialEmissionScale(option: number | "auto", emissions: number[]): number {
+  return resolveIntensityScale(option, isPhotometric([], emissions));
 }
 
 type EmitterModel = "radiance" | "point";

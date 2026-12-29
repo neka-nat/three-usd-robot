@@ -134,7 +134,9 @@ function readMeshes(
   const countsValue = prim.GetAttribute("faceVertexCounts").Get();
   const indicesValue = prim.GetAttribute("faceVertexIndices").Get();
   const counts = isNumberArray(countsValue) ? countsValue : [];
-  const indices = isNumberArray(indicesValue) ? indicesValue : [];
+  const authored = isNumberArray(indicesValue) ? indicesValue : [];
+  const leftHanded = prim.GetAttribute("orientation").Get() === "leftHanded";
+  const indices = leftHanded ? turnedFaces(counts, authored) : authored;
   const normalsValue = prim.GetAttribute("normals").Get();
   const stValue = prim.GetAttribute("primvars:st").Get();
   const displayColor = prim.GetAttribute("primvars:displayColor").Get();
@@ -247,6 +249,17 @@ function readMeshes(
   return out;
 }
 
+/** Wind every face the other way, from the same first corner: exports are right-handed. */
+function turnedFaces(counts: number[], indices: number[]): number[] {
+  const out = indices.slice();
+  let start = 0;
+  for (const count of counts) {
+    for (let k = 1; k < count; k++) out[start + k] = indices[start + count - k]!;
+    start += count;
+  }
+  return out;
+}
+
 const APPROXIMATIONS: ReadonlySet<string> = new Set([
   "none",
   "convexHull",
@@ -294,7 +307,8 @@ function firstBindingTarget(prim: Prim, relName: string): string | undefined {
 
 /** PBR constants + texture asset paths of the bound material. */
 function readBoundMaterial(stage: Stage, prim: Prim): ExportMaterial | undefined {
-  const bound = resolveBoundMaterial(stage, prim);
+  // The export writes a UsdPreviewSurface: start from the asset's own, if any.
+  const bound = resolveBoundMaterial(stage, prim, { surfacePreference: "preview" });
   if (!bound) return undefined;
   const material: ExportMaterial = { name: boundMaterialName(prim) ?? "Material" };
   if (bound.color) material.diffuseColor = bound.color;

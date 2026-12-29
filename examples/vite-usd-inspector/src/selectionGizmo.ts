@@ -36,6 +36,8 @@ export type SelectionGizmoOptions = {
   getRoot: () => THREE.Object3D | null;
   /** Maps a hit mesh to its movable unit; defaults to the direct child of root. */
   resolveUnit?: (hit: THREE.Object3D, root: THREE.Object3D) => THREE.Object3D | null;
+  /** Fired whenever another unit, or none, gets the gizmo. */
+  onSelect?: (unit: THREE.Object3D | null, previous: THREE.Object3D | null) => void;
   /** Fired on viewport picks only: the unit and the exact mesh hit. */
   onPick?: (unit: THREE.Object3D | null, hit: THREE.Object3D | null) => void;
   /** Skip the pick (another gizmo owns the pointer, say). */
@@ -64,6 +66,7 @@ export function createSelectionGizmo(options: SelectionGizmoOptions): SelectionG
   }
 
   function select(unit: THREE.Object3D | null): void {
+    if (unit !== selected) options.onSelect?.(unit, selected);
     selected = unit;
     gizmo.detach();
     clearBox();

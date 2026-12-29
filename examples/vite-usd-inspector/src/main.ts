@@ -2,9 +2,9 @@ import GUI from "lil-gui";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { TransformControls } from "three/addons/controls/TransformControls.js";
+import { LightProbeGridWebGL } from "three/addons/lighting/LightProbeGridWebGL.js";
 import { RectAreaLightUniformsLib } from "three/addons/lights/RectAreaLightUniformsLib.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
-import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import {
@@ -16,27 +16,42 @@ import {
   writeUsdz,
 } from "three-usd-robot";
 import { createJointSliderPanel } from "three-usd-robot/extras";
-import { type TcpTargetEvent, TcpTargetHandle } from "three-usd-robot/helpers";
+import {
+  MergedMeshes,
+  SurfaceFinish,
+  type TcpTargetEvent,
+  TcpTargetHandle,
+} from "three-usd-robot/helpers";
 import {
   applyRenderDefaults,
   applyUsdEnvironment,
+  createFactoryEnvironment,
+  FACTORY_KEY_INTENSITY,
+  IrradianceGrid,
+  ReflectionProbe,
   type ToneMappingPreset,
 } from "three-usd-robot/rendering";
+import { AmbientOcclusionPass } from "./ambientOcclusionPass.js";
 import { type GizmoMode, createSelectionGizmo } from "./selectionGizmo.js";
 import { type UsdTreePanel, createUsdTreePanel } from "./usdTreePanel.js";
 
 /** NVIDIA's public Isaac Sim asset CDN — no login, and CORS is open. */
-const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 
-/** Stock Isaac Sim robots plus the samples shipped with this example. */
+/** Stock Isaac Sim robots and SimReady equipment, plus the samples shipped with this example. */
 const PRESETS: Record<string, string> = {
   "Franka Panda (Isaac Sim)": `${ISAAC}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd`,
   "Kawasaki RS007N + gripper": `${ISAAC}/Isaac/Robots/Kawasaki/RS007N/rs007n_onrobot_rg2.usd`,
-  "Fanuc CRX-10iA/L": `${ISAAC}/Isaac/Robots/Fanuc/CRX10IAL/crx10ial.usd`,
+  "Fanuc CRX-10iA (SimReady)": `${ISAAC}/Isaac/SimReady/OEMs/FANUC-CORPORATION/Crx10ia/NVIDIA/3.0.2/crx10ia.usda`,
+  "KUKA KR210 L150 (SimReady)": `${ISAAC}/Isaac/SimReady/OEMs/KUKA/KR210_L150/NVIDIA/3.0.2/kr210_l150.usda`,
   "Flexiv Rizon 4": `${ISAAC}/Isaac/Robots/Flexiv/Rizon4/flexiv_rizon4.usd`,
   "Shadow Hand (25 joints)": `${ISAAC}/Isaac/Robots/ShadowRobot/ShadowHand/shadow_hand.usd`,
+  "Pallet stacker (SimReady)": `${ISAAC}/Isaac/SimReady/Industrial/Warehouse/Equipment/Sm_Vehicle_Forklift_Orange_A01_01/2026.10.10/sm_vehicle_forklift_orange_a01_01.usd`,
+  "Conveyor (SimReady)": `${ISAAC}/Isaac/SimReady/Industrial/Warehouse/Equipment/Warehouse_ConveyorBelt_A08/2026.11.16/sm_warehouse_conveyorBelt_a08_01.usda`,
   "Simple Room (UsdLux lights)": `${ISAAC}/Isaac/Environments/Simple_Room/simple_room.usd`,
-  "Factory cell (authored here)": "/factory.usda",
+  "Warehouse (Isaac Sim)": `${ISAAC}/Isaac/Environments/Simple_Warehouse/warehouse.usd`,
+  // The site has browsers keep `.usda` files for good (vercel.json): count up when the cell changes.
+  "Factory cell (authored here)": "/factory.usda?v=2",
   "Sample arm": "/robot.usda",
   "Animated arm": "/arm_anim.usda",
 };
@@ -54,24 +69,30 @@ const initialUrl =
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.setPixelRatio(window.devicePixelRatio);
-// ACES tone mapping + soft shadow maps — the library's viewer defaults.
-applyRenderDefaults(renderer);
+// Isaac Sim's tone curve + soft shadow maps.
+applyRenderDefaults(renderer, { toneMapping: "RTX" });
 document.body.appendChild(renderer.domElement);
 
 // RectAreaLight (USD RectLight/DiskLight) needs its LTC lookup tables in WebGL.
 RectAreaLightUniformsLib.init();
 
 const scene = new THREE.Scene();
-// The composer tone-maps the clear color too (ACES crushes near-black), so
-// the post-processed path needs a lighter gray to land on the same look.
-const DEFAULT_BACKGROUND = new THREE.Color(0x202024);
-const COMPOSER_BACKGROUND = new THREE.Color(0x4a4a52);
+// The composer tone-maps the clear color too, so the post-processed path needs
+// a lighter gray to land on the same look.
+const DEFAULT_BACKGROUND = new THREE.Color(0x303033);
+const COMPOSER_BACKGROUND = new THREE.Color(0x3d3d3f);
 const defaultBackground = () =>
   lighting.ambientOcclusion ? COMPOSER_BACKGROUND : DEFAULT_BACKGROUND;
 scene.background = DEFAULT_BACKGROUND;
 
-/** Drop any DomeLight environment from a previously loaded asset. */
+/** Drop the environment of a previously loaded asset. */
 function resetEnvironment() {
+  probe?.dispose();
+  probe = null;
+  indirect?.dispose();
+  indirect = null;
+  gathering = false;
+  if (scene.environment !== factoryEnvironment) scene.environment?.dispose();
   scene.environment = null;
   scene.background = defaultBackground();
   lighting.environment = 1;
@@ -86,18 +107,21 @@ camera.position.set(2, 2, 2);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 
-scene.add(new THREE.GridHelper(4, 8, 0x444444, 0x303030));
+const grid = new THREE.GridHelper(4, 8, 0x565656, 0x424242);
+scene.add(grid);
 
-// Fallback rig for stages that author no UsdLux lights (most robot assets);
-// stages with their own lights switch it off after load (re-enable in the GUI).
+// Fallback rig for stages that author no UsdLux lights (most robot assets): a
+// factory hall as the environment (see `load`) and one key light that adds the
+// shadow. Stages with their own lights switch it off (re-enable in the GUI).
+const factoryEnvironment = createFactoryEnvironment();
 const fallbackLights = new THREE.Group();
 fallbackLights.name = "fallbackLights";
-fallbackLights.add(new THREE.HemisphereLight(0xffffff, 0x404040, 0.3)); // IBL (M30) carries the ambient
-const sun = new THREE.DirectionalLight(0xffffff, 1.0); // key light over the RoomEnvironment (M30)
+const sun = new THREE.DirectionalLight(0xffffff, FACTORY_KEY_INTENSITY);
 sun.position.set(3, 5, 2);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 4;
 fallbackLights.add(sun);
 fallbackLights.add(sun.target);
 scene.add(fallbackLights);
@@ -141,29 +165,9 @@ function frame(object: THREE.Object3D) {
   shadowCatcher.scale.setScalar(radius * 8);
   shadowCatcher.position.set(center.x, box.min.y - radius * 0.001, center.z);
 
-  // GTAO works in world units: a tenth of the scene radius (5 cm – 60 cm)
+  // Occlusion works in world units: a tenth of the scene radius (5 cm – 60 cm)
   // reads as contact occlusion on a desk robot and on a room alike.
-  gtaoPass?.updateGtaoMaterial({
-    radius: THREE.MathUtils.clamp(radius * 0.1, 0.05, 0.6),
-    distanceExponent: 1,
-    thickness: 1,
-    scale: 1,
-    samples: 16,
-    distanceFallOff: 1,
-    screenSpaceRadius: false,
-  });
-}
-
-/** Free the GPU resources of a robot before dropping it. */
-function dispose(object: THREE.Object3D) {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    mesh.geometry.dispose();
-    for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-      material.dispose();
-    }
-  });
+  occlusionPass.radius = THREE.MathUtils.clamp(radius * 0.1, 0.05, 0.6);
 }
 
 // ---------------------------------------------------------------------------
@@ -194,7 +198,7 @@ gui
     void load(url);
   });
 
-const clock = new THREE.Clock();
+const clock = new THREE.Timer();
 let robot: ThreeUsdRobot | null = null;
 let tick: (() => void) | undefined;
 let jointFolder: GUI | undefined;
@@ -332,6 +336,11 @@ const selection = createSelectionGizmo({
   orbit: controls,
   getRoot: () => robot,
   resolveUnit: unitForHit,
+  // A selected prim may move, so it draws itself until it is put down (M41).
+  onSelect: (unit, previous) => {
+    if (previous) merged?.absorb(previous);
+    if (unit) merged?.release(unit);
+  },
   ignoreWhen: () => tcpControls.dragging || tcpControls.axis !== null,
   onPick: (unit, hit) => {
     // Reveal the exact mesh prim when one was hit, else the unit's link prim.
@@ -342,6 +351,33 @@ const selection = createSelectionGizmo({
     treePanel?.select(path);
   },
 });
+
+const drawing = {
+  /** `?finish=1`: orange peel, brushing and rounded edges on surfaces without textures (M43). */
+  finish: params.get("finish") === "1",
+  /**
+   * Prims that look alike are drawn together: a factory cell takes a quarter of
+   * the draw calls. `?merge=0` starts without, to compare.
+   */
+  merge: params.get("merge") !== "0",
+};
+let finish: SurfaceFinish | null = null;
+let merged: MergedMeshes | null = null;
+function restoreMeshes() {
+  merged?.dispose();
+  finish?.dispose();
+  merged = null;
+  finish = null;
+}
+function prepareMeshes() {
+  restoreMeshes();
+  finish = robot && drawing.finish ? new SurfaceFinish(robot) : null;
+  // Merging copies the geometry, so it comes last.
+  merged = robot && drawing.merge ? new MergedMeshes(robot) : null;
+  if (selection.object) merged?.release(selection.object);
+}
+gui.add(drawing, "finish").name("surface finish").onChange(prepareMeshes);
+gui.add(drawing, "merge").name("merge draw calls").onChange(prepareMeshes);
 
 /** The direct child of the robot root containing `obj` — the movable unit. */
 function unitOf(obj: THREE.Object3D): THREE.Object3D | null {
@@ -406,26 +442,22 @@ gizmoFolder.add({ deselect }, "deselect").name("deselect (Esc)");
 
 const lighting = {
   fallback: true,
-  toneMapping: "ACES" as ToneMappingPreset,
+  toneMapping: "RTX" as ToneMappingPreset,
   exposure: 1,
   environment: 1,
-  // `?ao=0` starts without the GTAO composer (automation on software GL).
+  // `?reflections=0` keeps the plain environment map inside cells and rooms,
+  // `?gi=0` its even light.
+  reflections: params.get("reflections") !== "0",
+  localLight: params.get("gi") !== "0",
+  // `?ao=0` starts without the ambient-occlusion pass (automation on software GL).
   ambientOcclusion: params.get("ao") !== "0",
 };
 /**
- * Exposure for photometric (Omniverse-scaled) stages lit by their own rig.
- * The loader's ×0.001 keeps lights, dome and emissives in balance; this sets
- * the absolute level. Measured with scripts/reference/compare.py against
- * Isaac Sim's official Simple Room render: with the interior dome fraction
- * below, the floor luminance matches within 5 % at 0.8 (M32).
- */
-const PHOTOMETRIC_EXPOSURE = 0.8;
-/**
  * Image-based lighting cannot be occluded by the scene: inside a closed room
  * the dome shines through the walls at full strength, while RTX only lets it
- * in through openings. When a stage brings fixtures (rect / disk / sphere
- * lights) and no distant sun — an interior — the dome is applied at this
- * fraction; the Lighting panel exposes the resulting value.
+ * in through openings. `takeReflections` solves that with a picture taken from
+ * inside. Without it, a stage that brings fixtures (rect / disk / sphere
+ * lights) and no distant sun — an interior — gets this fraction of its dome.
  */
 const INTERIOR_DOME_FRACTION = 0.3;
 const lightingFolder = gui.addFolder("Lighting");
@@ -434,14 +466,15 @@ const fallbackCtrl = lightingFolder
   .name("fallback rig")
   .onChange((on: boolean) => {
     fallbackLights.visible = on;
+    void applyEnvironment();
   });
 lightingFolder
-  .add(lighting, "toneMapping", ["ACES", "AgX", "neutral", "none"])
+  .add(lighting, "toneMapping", ["RTX", "ACES", "AgX", "neutral", "none"])
   .name("tone mapping")
   .onChange((preset: ToneMappingPreset) => {
     applyRenderDefaults(renderer, { toneMapping: preset });
   });
-const exposureCtrl = lightingFolder
+lightingFolder
   .add(lighting, "exposure", 0.05, 4, 0.05)
   .onChange((value: number) => {
     renderer.toneMappingExposure = value;
@@ -456,42 +489,109 @@ const environmentCtrl = lightingFolder
     }
   });
 
+lightingFolder
+  .add(lighting, "reflections")
+  .name("scene reflections")
+  .onChange(() => void applyEnvironment());
+lightingFolder
+  .add(lighting, "localLight")
+  .name("local indirect light")
+  .onChange(() => void applyEnvironment());
+
 // Post-processing stays app-side by design (see docs/lighting.md) — this is
-// the recipe: RenderPass → GTAOPass → OutputPass on an MSAA target (so the
-// anti-aliasing survives the composer), on by default since M30 — Isaac's
-// renderers always compute ambient occlusion.
-let composer: EffectComposer | null = null;
-let gtaoPass: GTAOPass | null = null;
-function ensureComposer(): EffectComposer {
-  if (!composer) {
-    const target = new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
-      type: THREE.HalfFloatType,
-      samples: 4,
-    });
-    composer = new EffectComposer(renderer, target);
-    composer.setPixelRatio(window.devicePixelRatio);
-    composer.addPass(new RenderPass(scene, camera));
-    gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
-    composer.addPass(gtaoPass);
-    composer.addPass(new OutputPass());
-  }
-  return composer;
-}
+// the recipe: RenderPass → AmbientOcclusionPass → OutputPass on an MSAA target
+// (so the anti-aliasing survives the composer) that keeps its depth as a
+// texture. On by default since M30: Isaac's renderers always compute ambient
+// occlusion.
+const composer = new EffectComposer(
+  renderer,
+  new THREE.WebGLRenderTarget(window.innerWidth, window.innerHeight, {
+    type: THREE.HalfFloatType,
+    samples: 4,
+    depthTexture: new THREE.DepthTexture(window.innerWidth, window.innerHeight),
+  }),
+);
+composer.setPixelRatio(window.devicePixelRatio);
+composer.addPass(new RenderPass(scene, camera));
+const occlusionPass = new AmbientOcclusionPass(camera);
+composer.addPass(occlusionPass);
+composer.addPass(new OutputPass());
 lightingFolder
   .add(lighting, "ambientOcclusion")
-  .name("GTAO (post)")
-  .onChange((on: boolean) => {
-    if (on) ensureComposer();
+  .name("ambient occlusion")
+  .onChange(() => {
     if (scene.background === DEFAULT_BACKGROUND || scene.background === COMPOSER_BACKGROUND) {
       scene.background = defaultBackground();
     }
   });
-if (lighting.ambientOcclusion) ensureComposer();
+lightingFolder.add(occlusionPass, "strength", 0, 1, 0.05).name("occlusion strength");
 scene.background = defaultBackground();
 lightingFolder.close();
 
-/** The RoomEnvironment PMREM, built once, for stages without a DomeLight (M30). */
-let roomEnvironment: THREE.Texture | null = null;
+/** Fixtures (rect / disk / sphere lights) and no distant sun. */
+const isInterior = (stage: ThreeUsdRobot) =>
+  stage.lights.length > 0 &&
+  !stage.lights.some((light) => (light as THREE.DirectionalLight).isDirectionalLight);
+
+/**
+ * Light the scene with its surroundings: the stage's DomeLight (environment
+ * map + background, in balance with the bound lights) or the factory hall —
+ * and inside a cell or a room, what is really seen from there (M40).
+ */
+let environmentTurn = 0;
+async function applyEnvironment() {
+  const stage = robot;
+  if (!stage) return;
+  environmentTurn += 1;
+  const turn = environmentTurn;
+  resetEnvironment();
+  const reflect = lighting.reflections && !lighting.fallback;
+  const dimmed = !reflect && isInterior(stage);
+  const env = await applyUsdEnvironment(stage, scene, {
+    background: true,
+    fallback: factoryEnvironment,
+    ...(dimmed
+      ? { intensityScale: (stage.lightIntensityScale ?? 1) * INTERIOR_DOME_FRACTION }
+      : {}),
+    onWarn: (m) => console.warn(`[three-usd-robot] ${m}`),
+  });
+  // The picture is taken once the surfaces have their colors.
+  if (reflect) await stage.texturesReady;
+  // The user may have switched assets, or a setting, while the images streamed in.
+  if (turn !== environmentTurn) return;
+  if (reflect) takeReflections(stage);
+  lighting.environment = reflect ? 1 : (env?.intensity ?? 1);
+  environmentCtrl.updateDisplay();
+}
+
+/**
+ * The scene's own picture as its environment (links stay out of it, as they
+ * will move), and the light that arrives by way of walls and floors, gathered
+ * all over the scene (M42) — a few points per frame, see `renderFrame`.
+ */
+let probe: ReflectionProbe | null = null;
+let indirect: IrradianceGrid | null = null;
+let gathering = false;
+function takeReflections(stage: ThreeUsdRobot) {
+  const helpers = [
+    grid,
+    shadowCatcher,
+    tcpControls.getHelper(),
+    ...(tcpHandle ? [tcpHandle] : []),
+  ];
+  probe = new ReflectionProbe(scene, {
+    exclude: [...helpers, ...stage.getLinkObjectsByPath().values()],
+  });
+  if (lighting.localLight) {
+    indirect = new IrradianceGrid(scene, LightProbeGridWebGL, { exclude: helpers });
+    gathering = true;
+  }
+  probe.update(renderer);
+}
+/** Gather light at some more points; the scene changes once all are done. */
+function gatherLight(points?: number) {
+  if (gathering && indirect) gathering = !indirect.update(renderer, points);
+}
 
 window.addEventListener("keydown", (event) => {
   const target = event.target as HTMLElement | null;
@@ -547,12 +647,12 @@ async function load(url: string) {
     // Isaac assets are variant-driven and multi-layer; the loader composes them.
     // `loadSceneGeometry` also draws scenery that belongs to no link.
     const next = await new ThreeUsdRobotLoader({ loadSceneGeometry: true }).loadAsync(url);
-    if (robot) {
-      scene.remove(robot);
-      dispose(robot);
-    }
+    restoreMeshes();
+    robot?.removeFromParent();
+    robot?.dispose();
     robot = next;
     scene.add(next);
+    prepareMeshes();
     next.showJointAxes = true;
     frame(next);
     setupTcp(next);
@@ -565,6 +665,8 @@ async function load(url: string) {
     lighting.fallback = next.domeLights.length === 0 && next.lights.length < 2;
     fallbackLights.visible = lighting.fallback;
     fallbackCtrl.updateDisplay();
+    // A room or a cell has a floor of its own.
+    grid.visible = lighting.fallback;
 
     if (next.stage) {
       treePanel = createUsdTreePanel(treeEl, inspectorEl, next.stage, {
@@ -592,39 +694,11 @@ async function load(url: string) {
     const statusText = `${next.robot.name} — ${next.getLinkNames().length} links, ${next.getJointNames().length} joints${lightNote}`;
     setStatus(statusText);
 
-    // Stages lit by their own photometric rig sit next to Isaac's default
-    // look at a lower exposure; anything on the fallback rig stays at 1.
-    lighting.exposure =
-      !lighting.fallback && (next.lightIntensityScale ?? 1) < 1 ? PHOTOMETRIC_EXPOSURE : 1;
-    renderer.toneMappingExposure = lighting.exposure;
-    exposureCtrl.updateDisplay();
-
-    // DomeLight → IBL: environment map (+ background), oriented and scaled
-    // consistently with the bound lights. HDRIs can be tens of MB, so keep the
-    // viewer interactive and note the fetch in the status line. Stages without
-    // a dome get three's RoomEnvironment instead (M30), so metals and glossy
-    // plastics have something to reflect.
-    resetEnvironment();
-    if (next.domeLights.length > 0) setStatus(`${statusText} — fetching dome environment…`);
-    const interior =
-      next.lights.some((l) => !(l as THREE.DirectionalLight).isDirectionalLight) &&
-      !next.lights.some((l) => (l as THREE.DirectionalLight).isDirectionalLight);
-    const env = await applyUsdEnvironment(next, scene, {
-      background: true,
-      fallback: roomEnvironment ?? "room",
-      fallbackIntensity: 0.8, // a white robot under a white studio box clips at 1
-      renderer,
-      ...(interior ? { intensityScale: (next.lightIntensityScale ?? 1) * INTERIOR_DOME_FRACTION } : {}),
-      onWarn: (m) => console.warn(`[three-usd-robot] ${m}`),
-    });
-    if (env?.source === "room") roomEnvironment = env.texture;
-    // The user may have switched assets while the HDRI streamed in.
-    if (robot !== next) {
-      resetEnvironment();
-      return;
-    }
-    lighting.environment = env?.intensity ?? 1;
-    environmentCtrl.updateDisplay();
+    // HDRIs and textures can be tens of MB, so keep the viewer interactive
+    // and note the fetch in the status line.
+    if (!lighting.fallback) setStatus(`${statusText} — fetching environment…`);
+    await applyEnvironment();
+    if (robot !== next) return;
     setStatus(statusText);
 
     // Playback controls appear only for animated assets.
@@ -658,20 +732,22 @@ window.addEventListener("resize", () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-  composer?.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
 });
 
 function renderFrame() {
+  clock.update();
   tick?.();
+  gatherLight(8);
   controls.update();
   selection.update();
-  if (lighting.ambientOcclusion && composer) composer.render();
+  if (lighting.ambientOcclusion) composer.render();
   else renderer.render(scene, camera);
 }
 
 // Viewer internals for automated tooling (screenshot scripts, e2e checks):
 // `renderOnce()` stops the loop and draws one deterministic frame, so a
-// software-GL headless browser can read the canvas without racing it.
+// headless browser can read the canvas without racing it.
 Object.assign(window as unknown as Record<string, unknown>, {
   __usdViewer: {
     scene,
@@ -682,9 +758,20 @@ Object.assign(window as unknown as Record<string, unknown>, {
     get robot() {
       return robot;
     },
-    get gtaoPass() {
-      return gtaoPass;
+    get probe() {
+      return probe;
     },
+    get indirect() {
+      return indirect;
+    },
+    get finish() {
+      return finish;
+    },
+    get merged() {
+      return merged;
+    },
+    occlusionPass,
+    takeReflections: () => robot && takeReflections(robot),
     get tcpHandle() {
       return tcpHandle;
     },
@@ -692,7 +779,11 @@ Object.assign(window as unknown as Record<string, unknown>, {
     tcpState,
     renderOnce() {
       renderer.setAnimationLoop(null);
+      gatherLight(); // all that is left
       renderFrame();
+      // Wait for the GPU: `toDataURL` copies the canvas as it is.
+      const gl = renderer.getContext();
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     },
     resume() {
       renderer.setAnimationLoop(renderFrame);

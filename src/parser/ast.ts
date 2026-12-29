@@ -59,9 +59,20 @@ export class UsdMatrix {
   }
 }
 
-/** An asset reference (`SdfAssetPath`), e.g. `@./meshes/link0.usd@`. */
+/**
+ * An asset reference (`SdfAssetPath`), e.g. `@./meshes/link0.usd@`.
+ *
+ * `path` is the authored string and is what gets written back out.
+ * `resolvedPath` is where it points: a relative path is relative to the layer
+ * that authored it, so composition fills this in before flattening moves the
+ * attribute into another layer (M39). It is absent on stages opened without
+ * composition; `<UDIM>` stays literal, as in pxr USD.
+ */
 export class AssetPath {
-  constructor(readonly path: string) {}
+  constructor(
+    readonly path: string,
+    readonly resolvedPath?: string,
+  ) {}
 }
 
 /**

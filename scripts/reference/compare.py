@@ -17,7 +17,7 @@ reference crop. Reported:
   geometric mean over regions is the single multiplier to apply.
 
 Regions are x,y,w,h fractions (0..1) of the cropped frame, origin top-left.
-Needs numpy, scipy and Pillow.
+Needs numpy and Pillow.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter
 
 
 def parse_box(text: str) -> tuple[int, int, int, int]:
@@ -72,6 +71,18 @@ def rgb_to_lab(rgb_srgb: np.ndarray) -> np.ndarray:
     a = 500 * (f[..., 0] - f[..., 1])
     b = 200 * (f[..., 1] - f[..., 2])
     return np.stack([L, a, b], axis=-1)
+
+
+def gaussian_filter(image: np.ndarray, sigma: float) -> np.ndarray:
+    """Blur a gray image, mirrored at its borders (as `scipy.ndimage` does)."""
+    radius = int(4 * sigma + 0.5)
+    weights = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    weights /= weights.sum()
+    for _ in range(2):  # along the rows, then along the columns
+        padded = np.pad(image, [(0, 0), (radius, radius)], mode="symmetric")
+        width = image.shape[1]
+        image = sum(w * padded[:, i : i + width] for i, w in enumerate(weights)).T
+    return image
 
 
 def ssim(a: np.ndarray, b: np.ndarray, sigma: float = 1.5) -> float:

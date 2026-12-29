@@ -15,7 +15,8 @@
       "three-usd-robot": ["../../src/index.ts"],
       "three-usd-robot/core": ["../../src/core.ts"],
       "three-usd-robot/helpers": ["../../src/helpers.ts"],
-      "three-usd-robot/react": ["../../src/react.tsx"]
+      "three-usd-robot/react": ["../../src/react.tsx"],
+      "three-usd-robot/rendering": ["../../src/rendering.ts"]
     }
   },
   "include": ["src", "vite.config.ts"]

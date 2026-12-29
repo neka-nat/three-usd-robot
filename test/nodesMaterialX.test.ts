@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { MeshPhysicalNodeMaterial } from "three/webgpu";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   Stage,
   type TextureOptions,
@@ -172,6 +172,29 @@ describe("standard_surface → NodeMaterial (M22)", () => {
     expect(calls[0]!.path).toBe("./albedo.png");
     expect(calls[0]!.options?.colorSpace).toBe("srgb");
     expect(calls[0]!.options?.channel).toBe(1);
+  });
+
+  it("frees its images with the material", () => {
+    const stage = stageOf(
+      mtlxUsda(
+        "                color3f inputs:base_color.connect = </World/Looks/Mat/Image.outputs:out>",
+        `            def Shader "Image"
+            {
+                uniform token info:id = "ND_image_color3"
+                asset inputs:file = @./albedo.png@
+                color3f outputs:out
+            }`,
+      ),
+    );
+    const texture = new THREE.Texture();
+    const material = createMaterialXNodeFactory({ textureProvider: () => texture })(
+      geomOf(stage),
+      stage,
+    ) as MeshPhysicalNodeMaterial;
+    const freed = vi.fn();
+    texture.addEventListener("dispose", freed);
+    material.dispose();
+    expect(freed).toHaveBeenCalledTimes(1);
   });
 });
 

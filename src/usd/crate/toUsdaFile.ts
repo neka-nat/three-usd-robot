@@ -177,9 +177,12 @@ function buildAttribute(crate: CrateReader, name: string, fm: Map<string, bigint
     const paths = connections.filter((c): c is string => typeof c === "string" && c.length > 0);
     if (paths.length > 0) attr.connections = paths;
   }
-  // Primvar interpolation drives faceVarying/vertex handling (M19).
-  const interpolation = asString(crate, fm.get("interpolation"));
-  if (interpolation !== undefined) attr.metadata.interpolation = interpolation;
+  // Primvar interpolation drives faceVarying/vertex handling (M19); the color
+  // space of an MDL texture input says how to decode the image (M39).
+  for (const key of ["interpolation", "colorSpace"]) {
+    const token = asString(crate, fm.get(key));
+    if (token !== undefined) attr.metadata[key] = token;
+  }
   const tsRep = fm.get("timeSamples");
   if (tsRep !== undefined) {
     const ts = crate.getTimeSamples(tsRep);
@@ -206,7 +209,7 @@ function buildRelationship(
   const targets = Array.isArray(targetsValue)
     ? (targetsValue.filter((t) => typeof t === "string") as string[])
     : [];
-  return {
+  const rel: RelationshipSpec = {
     kind: "relationship",
     name,
     custom: false,
@@ -215,6 +218,10 @@ function buildRelationship(
     metadata: {},
     line: 0,
   };
+  // Material binding strength (`strongerThanDescendants`), M39.
+  const strength = asString(crate, fm.get("bindMaterialAs"));
+  if (strength !== undefined) rel.metadata.bindMaterialAs = strength;
+  return rel;
 }
 
 const ARC_FIELDS = ["references", "payload", "payloads", "inherits", "specializes"];
@@ -225,6 +232,9 @@ function buildPrimMetadata(crate: CrateReader, fm: Map<string, bigint>): Metadat
   if (Array.isArray(apiSchemas)) meta.apiSchemas = apiSchemas as UsdValue[];
   const kind = asString(crate, fm.get("kind"));
   if (kind !== undefined) meta.kind = kind;
+  if (fm.has("active") && crate.getValue(fm.get("active")!) === false) meta.active = false;
+  const inactiveIds = fm.has("inactiveIds") ? crate.getValue(fm.get("inactiveIds")!) : undefined;
+  if (Array.isArray(inactiveIds)) meta.inactiveIds = inactiveIds as UsdValue[];
   // Variant selections drive which variant the composer grafts.
   const variants = fm.has("variantSelection")
     ? crate.getValue(fm.get("variantSelection")!)

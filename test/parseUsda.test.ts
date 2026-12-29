@@ -183,6 +183,46 @@ describe("Physics joints & relationships", () => {
   });
 });
 
+describe("reorder statements (M39)", () => {
+  it("orders prims as listed, and skips property order", () => {
+    const file = parseUsda(`#usda 1.0
+reorder rootPrims = ["Tool", "Arm"]
+def Xform "Arm"
+{
+    reorder nameChildren = ["c", "a"]
+    reorder properties = ["y", "x"]
+    double x = 1
+    double y = 2
+    def "a"
+    {
+    }
+    def "b"
+    {
+    }
+    def "c"
+    {
+    }
+}
+def "Tool"
+{
+}
+reorder rootPrims = ["Tool", "Arm"]`);
+    expect(file.prims.map((prim) => prim.name)).toEqual(["Tool", "Arm"]);
+    const arm = file.prims[1]!;
+    expect(arm.children.map((prim) => prim.name)).toEqual(["c", "a", "b"]);
+    expect(arm.properties.map((property) => property.name)).toEqual(["x", "y"]);
+  });
+
+  it("still reads reorder as a relationship qualifier", () => {
+    const file = parseUsda(`#usda 1.0
+def "a"
+{
+    reorder rel targets = [</b>, </c>]
+}`);
+    expect(file.prims[0]!.properties[0]).toMatchObject({ listOp: "reorder", name: "targets" });
+  });
+});
+
 describe("error reporting", () => {
   it("throws ParseError with a line number for malformed prims", () => {
     let err: unknown;

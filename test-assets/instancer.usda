@@ -1,0 +1,69 @@
+#usda 1.0
+(
+    defaultPrim = "Cell"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Cell"
+{
+    def PointInstancer "Parts" (
+        append inactiveIds = [14]
+    )
+    {
+        custom matrix4d[] expected:transforms = [( (0.5, 0, 0, 0), (0, 0.5, 0, 0), (0, 0, 0.5, 0), (0, 0, 0.25, 1) ), ( (1.56557035446167, 1.0971556901931763, -0.5868884325027466, 0), (-0.9634026288986206, 1.6658851504325867, 0.5441195964813232, 0), (0.7874287366867065, -0.14303898811340332, 1.8328086733818054, 0), (1, 0.5, 0, 1) ), ( (0.11663788557052612, 0.45365121960639954, -0.1746881604194641, 0), (-0.6713098883628845, 0.41027018427848816, 0.6170693635940552, 0), (1.0549219250679016, 0.1361108422279358, 1.0575139671564102, 0), (2.527460962533951, 1.068055421113968, 0.5287569835782051, 1) ), ( (0.4004528522491455, -0.0013814568519592285, -0.2992299795150757, 0), (0.2756809592247009, -0.1926560401916504, 0.36987704038619995, 0), (0.11636364459991455, 0.4613102078437805, 0.1536719799041748, 0), (5.058181822299957, 2.7306551039218903, 0.0768359899520874, 1) )]
+        int64[] ids = [10, 11, 12, 13, 14, 15]
+        int64[] invisibleIds = [13]
+        quath[] orientations = [(1, 0, 0, 0), (0.939453, 0.0914307, 0.182861, 0.27417), (0.766113, 0.171753, 0.343506, 0.515137), (0.5, 0.231445, 0.462891, 0.694336), (0.173706, 0.263184, 0.526367, 0.789551), (-0.173706, 0.263184, 0.526367, 0.789551)]
+        point3f[] positions = [(0, 0, 0), (1, 0.5, 0), (2, 1, 0), (3, 1.5, 0), (4, 2, 0), (5, 2.5, 0)]
+        int[] protoIndices = [0, 1, 0, 0, 1, 0]
+        rel prototypes = [
+            </Cell/Parts/Prototypes/Bolt>,
+            </_Library/Washer>,
+        ]
+        float3[] scales = [(1, 1, 1), (2, 2, 2), (1, 2, 3), (1, 1, 1), (1, 1, 1), (-1, 1, 1)]
+        double3 xformOp:translate = (0, 0, 1)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def "Prototypes"
+        {
+            def Xform "Bolt"
+            {
+                float3 xformOp:scale = (0.5, 0.5, 0.5)
+                double3 xformOp:translate = (0, 0, 0.25)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+
+                def Cube "head"
+                {
+                    double size = 0.2
+                    double3 xformOp:translate = (0, 0, 0.6)
+                    uniform token[] xformOpOrder = ["xformOp:translate"]
+                }
+
+                def Cylinder "shaft"
+                {
+                    double height = 1
+                    double radius = 0.05
+                }
+            }
+        }
+    }
+
+    def Xform "Removed" (
+        active = false
+    )
+    {
+        def Cube "box"
+        {
+        }
+    }
+}
+
+class "_Library"
+{
+    def Sphere "Washer"
+    {
+        double radius = 0.1
+    }
+}
+

@@ -51,7 +51,7 @@ renderer.setAnimationLoop(() => {
 
 WebXR renders straight into the session's layer, so the plain WebGL path is
 the one to use: `renderer.xr.enabled = true`, the usual
-[`applyRenderDefaults`](./lighting.md#render-defaults) (tone mapping applies
+[`applyRenderDefaults`](./lighting.md#render-defaults-tone-mapping-shadows-exposure) (tone mapping applies
 to the XR layer like to the screen), lights and shadows as bound by the
 loader, no post stack. Two details that bite:
 
@@ -106,7 +106,8 @@ the XR viewer drives the same handle with a controller grip (`bindXrGrab`).
 
 `examples/vite-xr-viewer` — vanilla three, `VRButton`,
 `XRControllerModelFactory` models, a floor grid at the XR floor, the loader's
-lights (or the fallback rig), HDRI domes as the background.
+lights (or the [factory hall](./lighting.md#domelight--environment-ibl) for
+assets without any), HDRI domes as the background.
 
 | Input | Action |
 | --- | --- |
@@ -233,23 +234,25 @@ python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&asset=/factory.u
     --aim right --select --profile /tmp/pw-profile
 python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&up=Z" zup.png --aim right
 python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1" tabletop.png --tabletop
-python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&asset=/arm_anim.usda" grab.png --grab
+python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&asset=/arm_anim.usda&anim=0" grab.png --grab
 python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&asset=/arm_anim.usda&anim=0" teach.png --teach
 python3 scripts/xr-capture.py "http://127.0.0.1:5175/?emulate=1&anim=0" ik.png --ik   # the Franka: 7 joints, orientation too
 ```
 
 Frame times from a software-GL browser say nothing about a headset; draw
-calls and triangle counts do. Measured through the emulator (2026-11):
+calls and triangle counts do. Measured through the emulator (2026-12):
 
 | Asset | Draw calls | Triangles |
 | --- | ---: | ---: |
-| Franka Panda (Isaac CDN) | 156 | 260k |
-| Factory cell (`factory.usda`) | 1,535 | 44k |
-| Animated arm (`arm_anim.usda`) | 46 | 18k |
+| Franka Panda (Isaac CDN) | 131 | 284k |
+| Factory cell (`factory.usda`) | 361 | 48k |
+| Animated arm (`arm_anim.usda`) | 50 | 17k |
 
-A Quest-class headset at 72 Hz is comfortable with a few hundred draw calls
-per eye; the cell's count (one mesh per gprim) is the thing to bring down —
-per-link / per-material merging is the candidate. The viewer itself has been
-confirmed on a Quest 3 (real scale, floor, controllers) over a LAN HTTPS dev
-server; see [the example's README](../examples/README.md) for the headset
+A Quest-class headset at 72 Hz is comfortable with a few hundred draw calls.
+The cell, with one mesh per gprim, took 1,535; two settings of the viewer bring
+that down, and both suit any XR app: [`MergedMeshes`](./runtime.md#fewer-draw-calls)
+draws prims that look alike together, and `areaLightShadows: false` saves the
+shadow map that each lamp would otherwise render. The viewer has been confirmed
+on a Quest 3 (real scale, floor, controllers) over a LAN HTTPS dev server, before
+these two; see [the example's README](../examples/README.md) for the headset
 setup.

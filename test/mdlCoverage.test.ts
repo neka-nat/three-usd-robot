@@ -120,7 +120,8 @@ describe("OmniPBR_ClearCoat (M20)", () => {
       mdlUsda(
         "OmniPBR_ClearCoat.mdl",
         "OmniPBR_ClearCoat",
-        `                color3f inputs:diffuse_color_constant = (0.5, 0.1, 0.1)
+        `                bool inputs:enable_clearcoat = true
+                color3f inputs:diffuse_color_constant = (0.5, 0.1, 0.1)
                 float inputs:metallic_constant = 0.9
                 float inputs:clearcoat_reflection_roughness = 0.15`,
       ),
@@ -137,13 +138,12 @@ describe("OmniPBR_ClearCoat (M20)", () => {
     expect(material.clearcoatRoughness).toBe(0.15);
   });
 
-  it("enable_clearcoat = false keeps the plain OmniPBR standard material", () => {
+  it("stays a plain OmniPBR standard material until enable_clearcoat (the module's default)", () => {
     const stage = stageOf(
       mdlUsda(
         "OmniPBR_ClearCoat.mdl",
         "OmniPBR_ClearCoat",
-        `                color3f inputs:diffuse_color_constant = (0.5, 0.1, 0.1)
-                bool inputs:enable_clearcoat = false`,
+        "                color3f inputs:diffuse_color_constant = (0.5, 0.1, 0.1)",
       ),
     );
     const bound = resolveBoundMaterial(stage, geomOf(stage))!;
@@ -159,7 +159,8 @@ describe("OmniPBR_ClearCoat (M20)", () => {
       mdlUsda(
         "OmniPBR_ClearCoat.mdl",
         "OmniPBR_ClearCoat",
-        "                asset inputs:clearcoat_normalmap_texture = @coat_n.png@",
+        `                bool inputs:enable_clearcoat = true
+                asset inputs:clearcoat_normalmap_texture = @coat_n.png@`,
       ),
     );
     expect(resolveBoundMaterial(stage, geomOf(stage))?.clearcoatNormalTexture?.path).toBe(
@@ -203,7 +204,7 @@ describe("OmniSurface (M20)", () => {
     expect(bound.clearcoat).toBe(0.8);
     expect(bound.clearcoatRoughness).toBe(0.05);
     expect(bound.emissiveColor).toEqual([1, 0.5, 0]);
-    expect(bound.emissiveIntensity).toBe(2);
+    expect(bound.emissiveIntensity).toBeCloseTo(2 / Math.PI, 9); // emission_lx by default
     expect(bound.opacity).toBe(0.75);
   });
 });

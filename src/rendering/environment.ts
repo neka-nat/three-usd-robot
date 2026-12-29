@@ -21,6 +21,7 @@ import { EXRLoader } from "three/addons/loaders/EXRLoader.js";
 import type { LightDescription } from "../schemas/usdLux.js";
 import type { ThreeUsdRobot } from "../three/ThreeUsdRobot.js";
 import { computeWorldTransform } from "../usd/xformOps.js";
+import { createFactoryEnvironment } from "./factoryEnvironment.js";
 import { decodeRadianceHdr } from "./radianceHdr.js";
 
 export type ApplyUsdEnvironmentOptions = {
@@ -36,10 +37,17 @@ export type ApplyUsdEnvironmentOptions = {
   /** The dome to apply when the stage has several (default: the first). */
   dome?: LightDescription;
   /**
-   * What to install when the stage authors no DomeLight (M30): `"room"`
-   * prefilters three's `RoomEnvironment` (a neutral studio box — needs
-   * `renderer`), a `THREE.Texture` is used as given (an equirect or PMREM
-   * texture of your own), `"none"` (default) leaves the scene untouched.
+   * What to install when the stage authors no DomeLight (M30):
+   *
+   * - `"none"` (default) leaves the scene untouched.
+   * - `"factory"` is a factory hall with rows of lamps (M40), see
+   *   {@link createFactoryEnvironment}. Pair it with a `DirectionalLight` of
+   *   {@link FACTORY_KEY_INTENSITY} for a look close to Isaac Sim's.
+   * - `"room"` prefilters three's `RoomEnvironment`, a neutral studio box that
+   *   lights from every side; needs `renderer`.
+   * - A `THREE.Texture` is used as given (an equirect or PMREM texture of your
+   *   own, made for the up axis of your scene).
+   *
    * Robot-only Isaac assets have no dome, and their metals and glossy
    * plastics only read right with something to reflect.
    */
@@ -52,12 +60,12 @@ export type ApplyUsdEnvironmentOptions = {
   onWarn?: (message: string) => void;
 };
 
-export type EnvironmentFallback = "none" | "room" | THREE.Texture;
+export type EnvironmentFallback = "none" | "factory" | "room" | THREE.Texture;
 
 /** What {@link applyUsdEnvironment} applied to the scene. */
 export type UsdEnvironment = {
   /** Where the environment came from: the stage's dome, or a fallback (M30). */
-  source: "dome" | "room" | "texture";
+  source: "dome" | "factory" | "room" | "texture";
   /** The DomeLight realized (absent for fallbacks). */
   dome?: LightDescription;
   /** The environment texture — equirectangular HDR/LDR, 1×1 dome color, or the fallback. */
@@ -83,7 +91,7 @@ export async function applyUsdEnvironment(
 ): Promise<UsdEnvironment | null> {
   const dome = options.dome ?? robot.domeLights[0];
   const onWarn = options.onWarn;
-  if (!dome) return applyFallbackEnvironment(scene, options);
+  if (!dome) return applyFallbackEnvironment(robot, scene, options);
 
   let texture: THREE.Texture | null = null;
   if (dome.textureFile) {
@@ -97,7 +105,7 @@ export async function applyUsdEnvironment(
       );
     }
     try {
-      texture = await loadDomeTexture(robot, dome.textureFile);
+      texture = await loadDomeTexture(robot, dome.textureFile, dome.resolvedTextureFile);
     } catch (err) {
       onWarn?.(
         `DomeLight texture ${dome.textureFile} could not be loaded (${(err as Error).message}); falling back to the dome color`,
@@ -122,6 +130,7 @@ export async function applyUsdEnvironment(
 
 /** The dome-less branch of {@link applyUsdEnvironment} (M30). */
 function applyFallbackEnvironment(
+  robot: ThreeUsdRobot,
   scene: THREE.Scene,
   options: ApplyUsdEnvironmentOptions,
 ): UsdEnvironment | null {
@@ -129,14 +138,17 @@ function applyFallbackEnvironment(
   if (fallback === "none") return null;
   let texture: THREE.Texture;
   let source: UsdEnvironment["source"];
-  if (fallback === "room") {
+  if (fallback === "factory") {
+    texture = createFactoryEnvironment({ up: robot.worldUp });
+    source = "factory";
+  } else if (fallback === "room") {
     if (!options.renderer) {
       options.onWarn?.(
         'fallback: "room" needs the renderer to prefilter the RoomEnvironment; no environment applied',
       );
       return null;
     }
-    texture = createRoomEnvironment(options.renderer);
+    texture = createRoomEnvironment(options.renderer, robot.worldUp);
     source = "room";
   } else {
     texture = fallback;
@@ -154,10 +166,16 @@ function applyFallbackEnvironment(
  * three's `RoomEnvironment` (a neutral studio box) prefiltered into an
  * environment texture — the stand-in sky for stages without a DomeLight
  * (M30). Build it once per renderer and reuse it; the caller owns disposal.
+ * `up` is the scene axis that its ceiling lies along.
  */
-export function createRoomEnvironment(renderer: THREE.WebGLRenderer): THREE.Texture {
+export function createRoomEnvironment(
+  renderer: THREE.WebGLRenderer,
+  up: "Y" | "Z" = "Y",
+): THREE.Texture {
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const texture = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  const room = new RoomEnvironment();
+  if (up === "Z") room.rotation.x = Math.PI / 2;
+  const texture = pmrem.fromScene(room, 0.04).texture;
   pmrem.dispose();
   return texture;
 }
@@ -167,12 +185,16 @@ export function createRoomEnvironment(renderer: THREE.WebGLRenderer): THREE.Text
  * (Radiance RGBE) and `.exr` decode to float data textures; anything else
  * decodes as an LDR image (browser only). The result is equirect-mapped.
  */
-async function loadDomeTexture(robot: ThreeUsdRobot, assetPath: string): Promise<THREE.Texture> {
+async function loadDomeTexture(
+  robot: ThreeUsdRobot,
+  assetPath: string,
+  resolvedPath: string | undefined,
+): Promise<THREE.Texture> {
   const context = robot.assetContext;
   if (!context) {
     throw new Error("robot carries no asset context (was it built by ThreeUsdRobotLoader?)");
   }
-  const url = context.resolver.resolve(assetPath, context.baseUrl);
+  const url = resolvedPath ?? context.resolver.resolve(assetPath, context.baseUrl);
   const bytes = context.resolver.fetchBytes
     ? await context.resolver.fetchBytes(url)
     : new TextEncoder().encode(await context.resolver.fetchText(url));

@@ -25,14 +25,17 @@ exported back to `.usda` / `.usdz` in the browser.
 - **Robots** — links, joints (fixed / revolute / continuous / prismatic), limits,
   drives, mimic couplings (gripper finger linkages) and the initial pose become
   a `setJointValue`-able hierarchy.
-- **Rendering** — meshes, solid gprims, point clouds and curves with `UsdShade`
-  materials (UsdPreviewSurface / Omniverse MDL / MaterialX, plus optional TSL
-  graph execution on WebGPU) and textures; up-axis and units normalized
-  automatically. Articulation-free stages load as static scenes.
+- **Rendering** — meshes, solid gprims, point clouds, curves and point instancers
+  with `UsdShade` materials (UsdPreviewSurface / Omniverse MDL / MaterialX, plus
+  optional TSL graph execution on WebGPU) and textures, `<UDIM>` sets included;
+  up-axis and units normalized automatically. Articulation-free stages load as
+  static scenes. Large cells draw in a few hundred calls with `MergedMeshes`.
 - **Lighting** — `UsdLux` lights (distant / sphere / rect / disk, ShapingAPI
   cones, ShadowAPI) become Three.js lights with shadows preconfigured, and
   DomeLights become HDRI environment lighting via
-  `three-usd-robot/rendering`.
+  `three-usd-robot/rendering`. The same entry has the tone curve of Omniverse RTX,
+  a factory hall for robots without lights of their own, and probes that light a
+  cell from the inside.
 - **Cameras** — `UsdGeomCamera` prims (film-back FOV, clipping, orthographic,
   exposure metadata) become Three.js cameras riding the joint hierarchy —
   view a cell through its authored sensor cameras.
@@ -49,10 +52,11 @@ exported back to `.usda` / `.usdz` in the browser.
 
 Stock Isaac Sim robot assets load straight from their public CDN — Franka
 Panda, UR10e, Fanuc CRX-10iA/L, Kuka KR210, Shadow Hand, Unitree H1/Go2 and
-friends all compose from their variant-driven, multi-layer form:
+friends all compose from their variant-driven, multi-layer form, and so do the
+machines, conveyors and racks of NVIDIA's SimReady library:
 
 ```ts
-const ROOT = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+const ROOT = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 const franka = await new ThreeUsdRobotLoader()
   .loadAsync(`${ROOT}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd`);
 
@@ -99,8 +103,8 @@ give the viewer a real look ([lighting guide](./docs/lighting.md)):
 ```ts
 import { applyRenderDefaults, applyUsdEnvironment } from "three-usd-robot/rendering";
 
-applyRenderDefaults(renderer); // ACES tone mapping + soft shadow maps
-await applyUsdEnvironment(robot, scene, { background: true, fallback: "room", renderer }); // DomeLight → HDRI, or a studio fallback
+applyRenderDefaults(renderer, { toneMapping: "RTX" }); // Isaac Sim's tone curve + soft shadow maps
+await applyUsdEnvironment(robot, scene, { background: true, fallback: "factory" }); // DomeLight → HDRI, or a factory hall
 ```
 
 `parse` also takes in-memory content (USDA text, an `ArrayBuffer` / typed
@@ -113,9 +117,9 @@ robotics-style Z-up world. Details in the [runtime guide](./docs/runtime.md).
 
 | Doc | Contents |
 | --- | --- |
-| [Runtime guide](./docs/runtime.md) | Input sources, up-axis & units, naming contract, mimic joints, viewer helpers & ghosts, static scenes, lights & cameras, joint sliders, React Three Fiber, using the core without Three.js |
-| [Materials](./docs/materials.md) | UsdPreviewSurface fidelity, Omniverse MDL family mappings, MaterialX, optional TSL graph execution (WebGPU) |
-| [Lighting](./docs/lighting.md) | UsdLux → Three.js lights, DomeLight → IBL environment, shadow & tone-mapping defaults, intensity calibration for Omniverse assets |
+| [Runtime guide](./docs/runtime.md) | Input sources, up-axis & units, naming contract, mimic joints, viewer helpers & ghosts, static scenes, fewer draw calls, discarding a robot, lights & cameras, joint sliders, React Three Fiber, using the core without Three.js |
+| [Materials](./docs/materials.md) | UsdPreviewSurface fidelity, textures, Omniverse MDL family mappings, surface finish, MaterialX, optional TSL graph execution (WebGPU) |
+| [Lighting](./docs/lighting.md) | UsdLux → Three.js lights, DomeLight → IBL environment, light from the scene itself, shadow & tone-mapping defaults, intensity calibration for Omniverse assets |
 | [Animation & recorded playback](./docs/recorded-playback.md) | Time-sampled trajectories, baked body-transform recordings, constraint diagnostics & joint projection |
 | [Exporting USD](./docs/export.md) | Re-export, `RobotBuilder` authoring, simulation-ready assets (mass / collision / Isaac Robot Schema), USDZ packaging |
 | [WebXR](./docs/xr.md) | Real-scale viewing in a headset: rendering path, XR origin vs. Y-up / Z-up worlds, controller-ray link picking, grabbing the TCP target handle, the IWER emulator for headless checks |
@@ -149,7 +153,7 @@ collision setup all serialize — see [Exporting USD](./docs/export.md).
 - **`vite-usd-inspector`** — the [live demo](https://three-usd-robot.vercel.app):
   vanilla Three.js + `lil-gui`, with a robot picker, a USD structure panel
   (prim tree + attribute inspector), a transform gizmo, joint sliders,
-  animation playback and USD export.
+  animation playback, USD export, and every lighting helper of the library.
 - **`vite-basic-viewer`** — the same thing through React Three Fiber.
 - **`vite-webgpu-nodes`** — MaterialX graph execution (TSL) on `WebGPURenderer`.
 - **`vite-xr-viewer`** — the WebXR viewer: a robot or a whole cell at real scale in a headset, with link picking from the controllers, a tabletop view and teleport; Y-up or Z-up worlds; checkable without a headset through the IWER emulator (see [WebXR](./docs/xr.md)).
@@ -165,9 +169,10 @@ factory cell and builds the deployable site.
 | --- | --- |
 | `three-usd-robot` | Three.js runtime — `ThreeUsdRobotLoader`, `ThreeUsdRobot`, `RobotBuilder`, export helpers |
 | `three-usd-robot/core` | Three.js-independent USD parser & writer, robot IR, forward-kinematics math |
-| `three-usd-robot/helpers` | Viewer helpers (joint axes, link frames, joint limits, highlights, ghosts) and interaction pieces (link picking, TCP target handle) |
+| `three-usd-robot/helpers` | Viewer helpers (joint axes, link frames, joint limits, highlights, ghosts), interaction pieces (link picking, TCP target handle), `MergedMeshes` for fewer draw calls and `SurfaceFinish` for close-up views |
+| `three-usd-robot/rendering` | Environment from the DomeLight or a factory hall, render defaults, `ReflectionProbe` and `IrradianceGrid` |
 | `three-usd-robot/extras` | Joint slider panel (bring your own `lil-gui`) |
-| `three-usd-robot/nodes` | Optional MaterialX → TSL execution (`three/webgpu`) — `createMaterialXNodeFactory`, `loadMaterialXDocument` |
+| `three-usd-robot/nodes` | Optional MaterialX → TSL execution (`three/webgpu`) — `createMaterialXNodeFactory`, `loadMaterialXDocument` — and the RTX tone curve for `WebGPURenderer` |
 | `three-usd-robot/react` | React Three Fiber `<UsdRobot>` component + hooks |
 | `three-usd-robot/xr` | WebXR pieces — origin rig (Y-up / Z-up worlds, recenter, teleport, player scale), controller-ray link picking, grip binding of the TCP target handle; depends on `three` alone |
 

@@ -5,7 +5,7 @@ Run with Isaac Sim's Python (standalone SimulationApp):
 
     ./python.sh scripts/reference/isaac_capture.py \
         --usd /path/to/three-usd-robot/examples/vite-usd-inspector/public/calibration/rect_15000.usda \
-        --out rect_15000_isaac.png --eye -2.45,-2.45,2.25 --target 0,0,0.25 \
+        --out rect_15000_isaac.png --eye=-2.45,-2.45,2.25 --target=0,0,0.25 \
         [--renderer RaytracedLighting|RealTimePathTracing|PathTracing] [--spp 256] \
         [--tonemap Aces|Linear|Clamp] [--size 1280x800] [--warmup 60]
 

@@ -1,6 +1,8 @@
 import * as THREE from "three";
-import { describe, expect, it } from "vitest";
+import type { WebGPURenderer } from "three/webgpu";
+import { afterEach, describe, expect, it } from "vitest";
 import { ThreeUsdRobotLoader } from "../src/index.js";
+import { registerRtxToneMapping } from "../src/nodes.js";
 import {
   type RenderDefaultsTarget,
   applyRenderDefaults,
@@ -67,5 +69,59 @@ def Xform "W"
     applyRenderDefaults(renderer, { exposure: robot.cameras[0]!.userData.usdCamera });
     // time 0.02 × iso 200/100 ÷ fStop² 4 × 2^1
     expect(renderer.toneMappingExposure).toBeCloseTo(0.02, 9);
+  });
+});
+
+describe('toneMapping "RTX" (M40)', () => {
+  const chunks = THREE.ShaderChunk as Record<string, string>;
+  const original = chunks.tonemapping_pars_fragment!;
+  afterEach(() => {
+    chunks.tonemapping_pars_fragment = original;
+  });
+
+  it("fills in three's placeholder curve, once", () => {
+    const renderer = fakeRenderer();
+    applyRenderDefaults(renderer, { toneMapping: "RTX" });
+    expect(renderer.toneMapping).toBe(THREE.CustomToneMapping);
+    const patched = chunks.tonemapping_pars_fragment!;
+    expect(patched).toMatch(/vec3 CustomToneMapping\( vec3 color \) \{\s*color \*= 0\.83/);
+    // Only the curve of CustomToneMapping changes.
+    expect(patched).toContain("vec3 ACESFilmicToneMapping");
+    expect(patched.match(/vec3 CustomToneMapping/g)).toHaveLength(1);
+
+    applyRenderDefaults(renderer, { toneMapping: "RTX" });
+    expect(chunks.tonemapping_pars_fragment).toBe(patched);
+  });
+
+  it("does not replace a curve of the app", () => {
+    const own = "vec3 CustomToneMapping( vec3 color ) { return color * 2.0; }";
+    chunks.tonemapping_pars_fragment = own;
+    const renderer = fakeRenderer();
+    const warnings: string[] = [];
+    applyRenderDefaults(renderer, { toneMapping: "RTX", onWarn: (m) => warnings.push(m) });
+    expect(renderer.toneMapping).toBe(THREE.ACESFilmicToneMapping);
+    expect(chunks.tonemapping_pars_fragment).toBe(own);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("asks for registerRtxToneMapping on a WebGPURenderer", () => {
+    const curves = new Map<THREE.ToneMapping, unknown>();
+    const renderer = {
+      ...fakeRenderer(),
+      isWebGPURenderer: true,
+      library: {
+        getToneMappingFunction: (type: THREE.ToneMapping) => curves.get(type) ?? null,
+        addToneMapping: (curve: unknown, type: THREE.ToneMapping) => curves.set(type, curve),
+      },
+    };
+    const warnings: string[] = [];
+    applyRenderDefaults(renderer, { toneMapping: "RTX", onWarn: (m) => warnings.push(m) });
+    expect(renderer.toneMapping).toBe(THREE.ACESFilmicToneMapping);
+    expect(warnings[0]).toContain("registerRtxToneMapping");
+
+    registerRtxToneMapping(renderer as unknown as WebGPURenderer);
+    applyRenderDefaults(renderer, { toneMapping: "RTX" });
+    expect(renderer.toneMapping).toBe(THREE.CustomToneMapping);
+    expect(chunks.tonemapping_pars_fragment).toBe(original);
   });
 });

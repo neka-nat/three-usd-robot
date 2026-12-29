@@ -29,6 +29,7 @@ import {
   pass,
   roughness,
   uniform,
+  vec2,
   vec4,
   velocity,
 } from "three/tsl";
@@ -36,20 +37,26 @@ import * as THREE from "three/webgpu";
 import { WebGPUPathTracer } from "three-gpu-pathtracer/webgpu";
 import { type ThreeUsdRobot, ThreeUsdRobotLoader } from "three-usd-robot";
 import { createJointSliderPanel } from "three-usd-robot/extras";
+import { MergedMeshes } from "three-usd-robot/helpers";
+import { registerRtxToneMapping } from "three-usd-robot/nodes";
 import {
   applyRenderDefaults,
   applyUsdEnvironment,
+  createFactoryEnvironment,
+  FACTORY_KEY_INTENSITY,
   type ToneMappingPreset,
 } from "three-usd-robot/rendering";
 
 /** NVIDIA's public Isaac Sim asset CDN — no login, and CORS is open. */
-const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/5.1";
+const ISAAC = "https://omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.3";
 
 const PRESETS: Record<string, string> = {
   "Franka Panda (Isaac Sim)": `${ISAAC}/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd`,
   "Kawasaki RS007N + gripper": `${ISAAC}/Isaac/Robots/Kawasaki/RS007N/rs007n_onrobot_rg2.usd`,
-  "Fanuc CRX-10iA/L": `${ISAAC}/Isaac/Robots/Fanuc/CRX10IAL/crx10ial.usd`,
+  "Fanuc CRX-10iA (SimReady)": `${ISAAC}/Isaac/SimReady/OEMs/FANUC-CORPORATION/Crx10ia/NVIDIA/3.0.2/crx10ia.usda`,
+  "KUKA KR210 L150 (SimReady)": `${ISAAC}/Isaac/SimReady/OEMs/KUKA/KR210_L150/NVIDIA/3.0.2/kr210_l150.usda`,
   "Shadow Hand (25 joints)": `${ISAAC}/Isaac/Robots/ShadowRobot/ShadowHand/shadow_hand.usd`,
+  "Pallet stacker (SimReady)": `${ISAAC}/Isaac/SimReady/Industrial/Warehouse/Equipment/Sm_Vehicle_Forklift_Orange_A01_01/2026.10.10/sm_vehicle_forklift_orange_a01_01.usd`,
   "Simple Room (UsdLux lights)": `${ISAAC}/Isaac/Environments/Simple_Room/simple_room.usd`,
   "Factory cell (authored here)": "/factory.usda",
   "Sample arm": "/robot.usda",
@@ -76,8 +83,9 @@ const renderer = new THREE.WebGPURenderer({ antialias: false, forceWebGL: !hasWe
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 await renderer.init();
-// ACES tone mapping + soft shadow maps (PCFShadowMap on r182+).
-applyRenderDefaults(renderer);
+// Isaac Sim's tone curve + soft shadow maps (PCFShadowMap on r182+).
+registerRtxToneMapping(renderer);
+applyRenderDefaults(renderer, { toneMapping: "RTX" });
 document.body.appendChild(renderer.domElement);
 // RectAreaLight (USD RectLight/DiskLight) needs its LTC lookup tables on WebGPU too.
 THREE.RectAreaLightNode.setLTC(RectAreaLightTexturesLib.init());
@@ -87,9 +95,8 @@ const backend =
     : "WebGL 2 fallback";
 
 const scene = new THREE.Scene();
-// The post stack tone-maps the clear color too (ACES crushes near-black),
-// so the background is a lighter gray than the inspector's.
-const DEFAULT_BACKGROUND = new THREE.Color(0x4a4a52);
+// Tone-mapped by the post stack: lands on the inspector's dark gray.
+const DEFAULT_BACKGROUND = new THREE.Color(0x3d3d3f);
 scene.background = DEFAULT_BACKGROUND;
 
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.001, 1000);
@@ -99,16 +106,18 @@ const controls = new OrbitControls(camera, renderer.domElement);
 const grid = new THREE.GridHelper(4, 8, 0x555555, 0x3a3a40);
 scene.add(grid);
 
-// Fallback rig for stages that author no UsdLux lights (most robot assets).
+// Fallback rig for stages that author no UsdLux lights (most robot assets): a
+// factory hall as the environment (see `load`) and one key light that adds the
+// shadow. The hall is a plain image, so the path tracer can sample it too.
+const factoryEnvironment = createFactoryEnvironment();
 const fallbackLights = new THREE.Group();
 fallbackLights.name = "fallbackLights";
-const hemisphere = new THREE.HemisphereLight(0xffffff, 0x404040, 0.3);
-fallbackLights.add(hemisphere);
-const sun = new THREE.DirectionalLight(0xffffff, 1.0);
+const sun = new THREE.DirectionalLight(0xffffff, FACTORY_KEY_INTENSITY);
 sun.position.set(3, 5, 2);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.normalBias = 0.02;
+sun.shadow.radius = 4;
 fallbackLights.add(sun);
 fallbackLights.add(sun.target);
 scene.add(fallbackLights);
@@ -121,44 +130,9 @@ const shadowCatcher = new THREE.Mesh(
 shadowCatcher.receiveShadow = true;
 scene.add(shadowCatcher);
 
-/**
- * A soft gradient sky as an equirect half-float texture — the stand-in
- * environment for dome-less stages. Unlike a PMREM'd RoomEnvironment it is a
- * plain image, so the path tracer can importance-sample it too.
- */
-function createGradientSky(): THREE.DataTexture {
-  const width = 128;
-  const height = 64;
-  const data = new Uint16Array(width * height * 4);
-  const zenith = [0.45, 0.6, 0.9];
-  const horizon = [1.0, 0.98, 0.95];
-  const ground = [0.28, 0.28, 0.3];
-  const mix = (a: number[], b: number[], t: number) => a.map((v, i) => v + ((b[i] ?? 0) - v) * t);
-  for (let y = 0; y < height; y++) {
-    // Row 0 is the bottom of the texture (v = 0) for an un-flipped DataTexture.
-    const t = y / (height - 1); // 0 = nadir, 1 = zenith
-    const rgb = t < 0.5 ? mix(ground, horizon, t * 2) : mix(horizon, zenith, (t - 0.5) * 2);
-    for (let x = 0; x < width; x++) {
-      const i = (y * width + x) * 4;
-      data[i] = THREE.DataUtils.toHalfFloat(rgb[0]!);
-      data[i + 1] = THREE.DataUtils.toHalfFloat(rgb[1]!);
-      data[i + 2] = THREE.DataUtils.toHalfFloat(rgb[2]!);
-      data[i + 3] = THREE.DataUtils.toHalfFloat(1);
-    }
-  }
-  const texture = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
-  texture.mapping = THREE.EquirectangularReflectionMapping;
-  texture.colorSpace = THREE.LinearSRGBColorSpace;
-  texture.magFilter = THREE.LinearFilter;
-  texture.minFilter = THREE.LinearFilter;
-  texture.generateMipmaps = false;
-  texture.needsUpdate = true;
-  return texture;
-}
-const gradientSky = createGradientSky();
-
 /** Drop any DomeLight environment from a previously loaded asset. */
 function resetEnvironment() {
+  if (scene.environment !== factoryEnvironment) scene.environment?.dispose();
   scene.environment = null;
   scene.background = DEFAULT_BACKGROUND;
   scene.environmentIntensity = 1;
@@ -207,18 +181,6 @@ function frame(object: THREE.Object3D) {
   dofFocusCtrl?.updateDisplay();
 }
 
-/** Free the GPU resources of a robot before dropping it. */
-function dispose(object: THREE.Object3D) {
-  object.traverse((child) => {
-    const mesh = child as THREE.Mesh;
-    if (!mesh.isMesh) return;
-    mesh.geometry.dispose();
-    for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-      material.dispose();
-    }
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Post-processing (real-time mode)
 // ---------------------------------------------------------------------------
@@ -248,9 +210,10 @@ const renderPipeline = new THREE.RenderPipeline(renderer);
 
 /**
  * Compose the frame: scene pass with MRT (color, packed normals, velocity,
- * metalness, roughness) → ambient occlusion or SSGI → additive SSR →
- * TRAA → bloom → depth of field. The pipeline applies tone mapping and the
- * output color space at the end.
+ * metalness + roughness — four half-float targets are 32 bytes per pixel, all
+ * that WebGPU guarantees) → ambient occlusion or SSGI → additive SSR → TRAA →
+ * bloom → depth of field. The pipeline applies tone mapping and the output
+ * color space at the end.
  */
 function buildPipeline() {
   const scenePass = pass(scene, camera);
@@ -259,8 +222,7 @@ function buildPipeline() {
       output,
       normal: packNormalToRGB(normalView),
       velocity,
-      metalness,
-      roughness,
+      surface: vec2(metalness, roughness),
     }),
   );
   const color = scenePass.getTextureNode("output");
@@ -291,8 +253,8 @@ function buildPipeline() {
       depth,
       normal as unknown as Parameters<typeof ssr>[2],
       {
-        metalnessNode: scenePass.getTextureNode("metalness").r,
-        roughnessNode: scenePass.getTextureNode("roughness").r,
+        metalnessNode: scenePass.getTextureNode("surface").r,
+        roughnessNode: scenePass.getTextureNode("surface").g,
         reflectNonMetals: true,
         camera,
       },
@@ -307,7 +269,7 @@ function buildPipeline() {
   if (post.bloom) {
     // Only the brightest parts (emissive LED rings, light panels) bloom — the
     // threshold sits above a sunlit white plastic.
-    node = node.add(bloom(node, 0.2, 0.2, 2.0));
+    node = node.add(bloom(node, 0.2, 0.2, 4.0));
   }
   if (post.dof) {
     node = dof(
@@ -337,9 +299,10 @@ let jointSnapshot = "";
  * share back into the panels — a ray tracer shadows area lights natively.
  */
 function prepareSceneForPathTracing(on: boolean) {
-  grid.visible = !on;
+  grid.visible = !on && lighting.fallback;
   shadowCatcher.visible = !on;
-  hemisphere.visible = !on; // the gradient sky / dome supplies the ambient
+  // The path tracer reads every mesh, so it gets the prims and not their merged copies.
+  for (const mesh of merged?.meshes ?? []) mesh.visible = !on;
   robot?.traverse((object) => {
     const proxy = object.userData.shadowProxy as THREE.SpotLight | undefined;
     if (!proxy?.isSpotLight) return;
@@ -399,7 +362,7 @@ gui
 
 const lighting = {
   fallback: true,
-  toneMapping: "ACES" as ToneMappingPreset,
+  toneMapping: "RTX" as ToneMappingPreset,
   exposure: 1,
   environment: 1,
 };
@@ -414,7 +377,7 @@ const fallbackCtrl = lightingFolder
     pathTracer?.updateLights();
   });
 lightingFolder
-  .add(lighting, "toneMapping", ["ACES", "AgX", "neutral", "none"])
+  .add(lighting, "toneMapping", ["RTX", "ACES", "AgX", "neutral", "none"])
   .name("tone mapping")
   .onChange((preset: ToneMappingPreset) => {
     applyRenderDefaults(renderer, { toneMapping: preset });
@@ -496,6 +459,8 @@ ptFolder.close();
 
 const clock = new THREE.Timer();
 let robot: ThreeUsdRobot | null = null;
+/** Draws prims that look alike together (M41): a factory cell takes a quarter of the calls. */
+let merged: MergedMeshes | null = null;
 let tick: (() => void) | undefined;
 let jointFolder: GUI | undefined;
 let playbackFolder: GUI | undefined;
@@ -512,16 +477,19 @@ async function load(url: string) {
     const next = await new ThreeUsdRobotLoader({ loadSceneGeometry: true }).loadAsync(url);
     if (robot) {
       prepareSceneForPathTracing(false);
-      scene.remove(robot);
-      dispose(robot);
+      robot.removeFromParent();
+      robot.dispose();
     }
     robot = next;
     scene.add(next);
+    merged = new MergedMeshes(next);
     frame(next);
 
     lighting.fallback = next.domeLights.length === 0 && next.lights.length < 2;
     fallbackLights.visible = lighting.fallback;
     fallbackCtrl.updateDisplay();
+    // A room or a cell has a floor of its own.
+    grid.visible = lighting.fallback;
     lighting.exposure =
       !lighting.fallback && (next.lightIntensityScale ?? 1) < 1 ? PHOTOMETRIC_EXPOSURE : 1;
     renderer.toneMappingExposure = lighting.exposure;
@@ -537,7 +505,7 @@ async function load(url: string) {
     const statusText = `${next.robot.name} — ${next.getLinkNames().length} links, ${next.getJointNames().length} joints${lightNote} · ${backend}`;
     setStatus(statusText);
 
-    // DomeLight → IBL, or the gradient sky for dome-less stages. Interiors
+    // DomeLight → IBL, or the factory hall for dome-less stages. Interiors
     // (fixtures, no sun) get the dome at a fraction: IBL is never occluded by
     // walls, a path tracer does that properly.
     resetEnvironment();
@@ -547,8 +515,7 @@ async function load(url: string) {
       !next.lights.some((l) => (l as THREE.DirectionalLight).isDirectionalLight);
     const env = await applyUsdEnvironment(next, scene, {
       background: true,
-      fallback: gradientSky,
-      fallbackIntensity: 0.8,
+      fallback: factoryEnvironment,
       ...(interior ? { intensityScale: (next.lightIntensityScale ?? 1) * INTERIOR_DOME_FRACTION } : {}),
       onWarn: (m) => console.warn(`[three-usd-robot] ${m}`),
     });
@@ -637,9 +604,16 @@ Object.assign(window as unknown as Record<string, unknown>, {
     get robot() {
       return robot;
     },
+    get merged() {
+      return merged;
+    },
+    get pathTracer() {
+      return pathTracer;
+    },
     rebuild: buildPipeline,
     renderOnce() {
       renderer.setAnimationLoop(null);
+      renderer.updateFrame(); // passes draw once per frame number
       renderFrame();
     },
     resume() {

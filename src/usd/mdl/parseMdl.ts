@@ -14,8 +14,10 @@
  * Only literal values are extracted: numbers, bools, strings, `color(…)` /
  * `floatN(…)` vectors, and `texture_2d("path", ::tex::gamma_*)`. Defaults that
  * are expressions, function calls, or cross-module references are skipped, as
- * are comments and `[[ … ]]` annotation blocks. Executing MDL stays out of
- * scope — this is a fidelity aid, not an interpreter.
+ * are comments and `[[ … ]]` annotation blocks. A `let { … } in Base(…)` body
+ * is kept as source text for the readers that understand its base (Unreal
+ * exports, see `unrealMaterial.ts`). Executing MDL stays out of scope — this
+ * is a fidelity aid, not an interpreter.
  */
 
 /** A literal value read from an MDL declaration. */
@@ -25,6 +27,8 @@ export type MdlValue = number | boolean | string | number[] | MdlTextureValue;
 export interface MdlTextureValue {
   /** Path as written in the module — relative paths anchor at the `.mdl` file. */
   assetPath: string;
+  /** Where the path points from the module's own location (set by `loadMdlModules`, M39). */
+  resolvedPath?: string;
   /** From the gamma argument: `gamma_srgb` → `"sRGB"`, `gamma_linear` → `"raw"`. */
   sourceColorSpace?: "sRGB" | "raw";
 }
@@ -45,6 +49,16 @@ export interface MdlMaterialDecl {
   base?: string;
   /** Literal named arguments of the wrapper's base call. */
   args: Map<string, MdlValue>;
+  /** Source text of a `let { type name = expr; … } in Base(name: expr, …)` body (M39). */
+  let?: MdlLetBody;
+}
+
+/** The variables and base-call arguments of a `let` body, as source text. */
+export interface MdlLetBody {
+  locals: Map<string, string>;
+  args: Map<string, string>;
+  /** The `texture_2d` literals inside the variables. */
+  textures: MdlTextureValue[];
 }
 
 /** The exported material declarations of one `.mdl` file. */
@@ -53,11 +67,13 @@ export interface MdlModule {
 }
 
 /**
- * Look up the parsed module for an authored `info:mdl:sourceAsset` path.
+ * Look up the parsed module for an `info:mdl:sourceAsset`. `assetPath` is the
+ * authored string; `resolvedPath` tells apart layers that spell different
+ * modules the same way, and is present whenever the stage was composed (M39).
  * Returning `undefined` means "module unavailable" — resolution then falls
  * back to authored USD inputs alone.
  */
-export type MdlModuleProvider = (assetPath: string) => MdlModule | undefined;
+export type MdlModuleProvider = (assetPath: string, resolvedPath?: string) => MdlModule | undefined;
 
 /** Parse the `export material` declarations of an `.mdl` module's source text. */
 export function parseMdl(text: string): MdlModule {
@@ -81,6 +97,7 @@ export function parseMdl(text: string): MdlModule {
       const end = statementEnd(src, i + 1);
       const body = parseWrapperBody(src.slice(i + 1, end));
       if (body.base) decl.base = body.base;
+      if (body.let) decl.let = body.let;
       decl.args = body.args;
       next = end;
     }
@@ -127,6 +144,10 @@ export function parseMdlLiteral(src: string): MdlValue | undefined {
     else if (gamma.includes("gamma_linear")) texture.sourceColorSpace = "raw";
     return texture;
   }
+  // Scalar constructors: `float(0.5)`, `int(1)`.
+  if (/^(?:float|double|int|bool)$/.test(name) && args.length === 1) {
+    return parseMdlLiteral(args[0] as string);
+  }
   const vector = VECTOR_RE.exec(name);
   if (vector) {
     const width = vector[1] ? Number(vector[1]) : 3;
@@ -156,29 +177,70 @@ function parseParamDefaults(src: string): Map<string, MdlValue> {
   return defaults;
 }
 
+type WrapperBody = Pick<MdlMaterialDecl, "base" | "args" | "let">;
+
 /**
- * Parse the body after `=`: a single `Base(name: value, …)` call yields the
- * wrapper base + args; anything else (a `let … in material(…)` definition, a
- * direct `material(…)`) yields neither.
+ * Parse the body after `=`: a `Base(name: value, …)` call, optionally behind a
+ * `let { … } in`, yields the wrapper base + args; anything else (a
+ * `let … in material(…)` definition, a direct `material(…)`) yields neither.
  */
-function parseWrapperBody(src: string): { base?: string; args: Map<string, MdlValue> } {
+function parseWrapperBody(src: string): WrapperBody {
   const args = new Map<string, MdlValue>();
-  const body = src.trim();
+  let body = src.trim();
+  let locals: Map<string, string> | undefined;
+  const letBlock = /^let\s*\{/.exec(body);
+  if (letBlock) {
+    const close = matchBracket(body, letBlock[0].length - 1, "{", "}");
+    const rest = close === -1 ? "" : body.slice(close).trim();
+    if (!/^in\b/.test(rest)) return { args };
+    locals = parseLocals(body.slice(letBlock[0].length, close - 1));
+    body = rest.slice(2).trim();
+  }
   const call = CALL_RE.exec(body);
   if (!call) return { args };
   const open = call[0].length - 1;
   if (matchParen(body, open) !== body.length) return { args };
   const base = (call[1] as string).split("::").pop() as string;
   if (base === "material") return { args };
+  const sources = new Map<string, string>();
   for (const arg of splitTopLevel(body.slice(open + 1, body.length - 1), ",")) {
     const colon = topLevelColon(arg);
     if (colon === -1) continue;
     const name = arg.slice(0, colon).trim();
     if (!IDENTIFIER_RE.test(name)) continue;
-    const value = parseMdlLiteral(arg.slice(colon + 1));
+    const source = arg.slice(colon + 1).trim();
+    sources.set(name, source);
+    const value = parseMdlLiteral(source);
     if (value !== undefined) args.set(name, value);
   }
-  return { base, args };
+  if (!locals) return { base, args };
+  return { base, args, let: { locals, args: sources, textures: textureLiterals(locals) } };
+}
+
+/** `type name = expr;` statements of a `let` block, by variable name. */
+function parseLocals(src: string): Map<string, string> {
+  const locals = new Map<string, string>();
+  for (const statement of splitTopLevel(src, ";")) {
+    const assign = topLevelAssign(statement);
+    if (assign === -1) continue;
+    const name = statement.slice(0, assign).trim().split(/\s+/).pop();
+    if (name && IDENTIFIER_RE.test(name)) locals.set(name, statement.slice(assign + 1).trim());
+  }
+  return locals;
+}
+
+/** Every distinct `texture_2d("…", gamma)` literal inside the variables. */
+function textureLiterals(locals: Map<string, string>): MdlTextureValue[] {
+  const found = new Map<string, MdlTextureValue>();
+  for (const source of locals.values()) {
+    for (const match of source.matchAll(/\btexture_2d\s*\(/g)) {
+      const open = match.index + match[0].length - 1;
+      const literal = source.slice(match.index, matchParen(source, open));
+      const value = parseMdlLiteral(literal);
+      if (isMdlTexture(value)) found.set(`${value.assetPath}|${value.sourceColorSpace}`, value);
+    }
+  }
+  return [...found.values()];
 }
 
 /** Remove comments and `[[ … ]]` annotation blocks, keeping string literals. */
@@ -242,6 +304,10 @@ function skipAnnotation(src: string, i: number): number {
 
 /** Index just past the `)` matching the `(` at `open`, or `-1`. */
 function matchParen(src: string, open: number): number {
+  return matchBracket(src, open, "(", ")");
+}
+
+function matchBracket(src: string, open: number, opener: string, closer: string): number {
   let depth = 0;
   let i = open;
   while (i < src.length) {
@@ -250,8 +316,8 @@ function matchParen(src: string, open: number): number {
       i = skipString(src, i);
       continue;
     }
-    if (c === "(") depth++;
-    else if (c === ")") {
+    if (c === opener) depth++;
+    else if (c === closer) {
       depth--;
       if (depth === 0) return i + 1;
     }

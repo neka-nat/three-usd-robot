@@ -39,19 +39,26 @@ export {
   type MeshKind,
 } from "./three/MeshBinding.js";
 export {
+  type ColorMask,
+  type ColorTransform,
   findBoundSurfaceShader,
+  type PaintLayer,
   type ResolvedMaterial,
   type ResolvedTexture,
   type ResolveMaterialOptions,
   resolveBoundMaterial,
+  type SimReadyMaterial,
+  type SurfacePreference,
   type TextureTransform,
   type TextureWrap,
 } from "./three/MaterialBinding.js";
 export {
+  type AssetTextureProvider,
   createTextureProvider,
   type TextureColorSpace,
   type TextureOptions,
   type TextureProvider,
+  type TextureProviderOptions,
 } from "./three/TextureBinding.js";
 export {
   type JointResidual,

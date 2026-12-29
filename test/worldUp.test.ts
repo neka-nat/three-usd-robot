@@ -57,6 +57,18 @@ const pos = async (
 };
 
 describe("worldUp — target world up-axis", () => {
+  it("tells which scene axis is up around the robot", async () => {
+    const up = async (text: string, options?: Parameters<typeof pos>[2]) =>
+      (await new ThreeUsdRobotLoader(options).parse(text)).worldUp;
+    expect(await up(ARM)).toBe("Y");
+    expect(await up(ARM, { worldUp: "Z" })).toBe("Z");
+    expect(await up(ARM, { worldUp: "keep" })).toBe("Z"); // the stage's own axis
+    expect(await up(YUP, { worldUp: "keep" })).toBe("Y");
+    expect(await up(YUP, { worldUp: "Z" })).toBe("Z");
+    expect(await up(ARM, { upAxisConversion: "auto" })).toBe("Y");
+    expect(await up(ARM, { upAxisConversion: "none" })).toBe("Z");
+  });
+
   it('normalizes a Z-up stage to Y-up by default (≡ worldUp: "Y")', async () => {
     expect(await pos(ARM, "link1")).toEqual([0, 1, 0]);
     expect(await pos(ARM, "link1", { worldUp: "Y" })).toEqual([0, 1, 0]);

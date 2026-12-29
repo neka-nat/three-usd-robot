@@ -1,7 +1,8 @@
 # Lighting
 
 How `UsdLux` light prims become Three.js lights (M25), what shadows are set up
-for you, and how to calibrate intensities.
+for you, how to calibrate intensities, and how to light a scene that brings no
+lights or that blocks its own sky.
 
 ## Coverage model
 
@@ -60,9 +61,10 @@ default is **`"auto"`**, decided once per stage:
 The resolved multiplier is stored on `robot.lightIntensityScale` (and
 `applyUsdEnvironment` defaults to it), and the authored value always remains
 on `userData.usdLight.intensity` for apps doing their own photometric
-mapping. Omniverse MDL emissive materials author the same unit (nits), so
-their `emissiveIntensity` follows the multiplier too and counts toward the
-detection (M29, see the materials guide).
+mapping. Glowing Omniverse MDL materials are photometric as well, so their
+`emissiveIntensity` follows the multiplier and counts toward the detection
+(M29) — on a stage without lights, OmniPBR's default emission is enough to
+trip it. Their units are in the [materials guide](./materials.md#omnipbr-semantics).
 
 ## Emitter model (sizes → intensities)
 
@@ -170,21 +172,82 @@ await applyUsdEnvironment(robot, scene, { background: true });
 - `background: true` mirrors the same texture, rotation and intensity onto
   `scene.background`.
 - **No dome?** Most robot-only Isaac assets author none, and without an
-  environment their metals and glossy plastics reflect nothing. `fallback:
-  "room"` (M30) prefilters three's `RoomEnvironment` (a neutral studio box)
-  through the `renderer` you pass and installs it at `fallbackIntensity`
-  (default 1); a `THREE.Texture` of your own is used as given. The result's
-  `source` says which path ran (`"dome"`, `"room"`, `"texture"`), and
-  `createRoomEnvironment(renderer)` builds the texture on its own for reuse.
-  Backgrounds stay dome-only.
+  environment their metals and glossy plastics reflect nothing. `fallback`
+  installs something to reflect, at `fallbackIntensity` (default 1):
+  - `"factory"` (M40) — a factory hall: rows of lamps, dim walls, a window to
+    one side. Shoulders catch the light and undersides fall off, where an even
+    studio flattens a white robot. The image is computed, so it needs no
+    renderer and no download, and serves `WebGPURenderer` as well. Its levels
+    were fitted to NVIDIA's RTX thumbnails of robots without textures, together
+    with a `DirectionalLight` of `FACTORY_KEY_INTENSITY`, which adds the shadow.
+  - `"room"` (M30) — three's `RoomEnvironment`, a neutral studio box that
+    lights from every side, prefiltered through the `renderer` you pass.
+  - a `THREE.Texture` of your own, used as given.
+
+  The ceiling lies along `robot.worldUp`, so Z-up worlds work as they are. The
+  result's `source` says which path ran (`"dome"`, `"factory"`, `"room"`,
+  `"texture"`); `createFactoryEnvironment({ up })` and
+  `createRoomEnvironment(renderer, up)` build the textures on their own for
+  reuse. Backgrounds stay dome-only.
 
   ```ts
-  const env = await applyUsdEnvironment(robot, scene, {
-    background: true,
-    fallback: "room",
-    renderer,
-  });
+  import { applyUsdEnvironment, FACTORY_KEY_INTENSITY } from "three-usd-robot/rendering";
+
+  const env = await applyUsdEnvironment(robot, scene, { background: true, fallback: "factory" });
+  if (env?.source === "factory") {
+    const key = new THREE.DirectionalLight(0xffffff, FACTORY_KEY_INTENSITY);
+    key.position.set(3, 5, 2);
+    key.castShadow = true;
+    scene.add(key);
+  }
   ```
+
+## Cells and rooms: light from the scene itself
+
+An environment map lights every point as if nothing stood in between. Inside a
+cell or a room the sky shines through the walls, the floor stays bright under
+the machines, and metal mirrors a sky that cannot be seen from there. Two
+helpers (`WebGLRenderer` only) put what is really seen from inside in its place:
+
+```ts
+import { LightProbeGridWebGL } from "three/addons/lighting/LightProbeGridWebGL.js"; // r187+
+import { IrradianceGrid, ReflectionProbe } from "three-usd-robot/rendering";
+
+await applyUsdEnvironment(robot, scene, { background: true });
+await robot.texturesReady; // the picture needs the colors of the surfaces
+
+const links = robot.getLinkObjectsByPath().values(); // they will move
+const reflections = new ReflectionProbe(scene, { exclude: [floorGrid, ...links] });
+const light = new IrradianceGrid(scene, LightProbeGridWebGL, { exclude: [floorGrid] });
+reflections.update(renderer);
+light.update(renderer);
+```
+
+- **`ReflectionProbe`** (M40) takes a picture of the scene in all directions and
+  installs it as `scene.environment`: walls block the sky, and lamps, floor and
+  machines show up in the reflections. The picture is taken from `position`, by
+  default at eye height in the middle of the scene, or beside it where that is
+  closed in. It costs 12 draws of the scene, so call `update` again when the
+  cell has changed, not every frame.
+- **`IrradianceGrid`** (M42) gathers the light that arrives by way of walls,
+  floors and machines at points all over the scene, `spacing` (default 1 world
+  unit) apart. The back of a shelf gets darker than the open floor, a red wall
+  tints what stands beside it, and the robot is lit by the points around it
+  wherever it moves. `update(renderer, 8)` handles 8 points per call and returns
+  `true` when the round is complete, to spread the work over frames. It uses
+  three's `LightProbeGridWebGL`, which you hand in because releases before r187
+  lack it, and extends three's shader chunk for it, once per page.
+
+Each remembers the environment it finds as the sky of its pictures, so create
+both before the first `update`. Glowing surfaces enter the pictures no brighter
+than `maxEmission` (3.2): a lamp is often a bright mesh beside a light that
+already does its work. `dispose()` gives the scene its former light back.
+
+On the demo cell, compared with a path-traced picture under the same lights, the
+mean color distance (ΔE76) is 7.5 with the reflection probe and 5.6 with both.
+Gathering the light of its 168 points takes 0.75 s; the time per frame stays the
+same. With both probes and the `"RTX"` tone curve, exposure 1 gives a room the
+brightness it has in Isaac Sim: 0.99 of NVIDIA's own picture of `Simple_Room`.
 
 ## Render defaults (tone mapping, shadows, exposure)
 
@@ -197,9 +260,23 @@ import { applyRenderDefaults } from "three-usd-robot/rendering";
 
 applyRenderDefaults(renderer); // ACES tone mapping + soft shadow maps
 applyRenderDefaults(renderer, {
-  toneMapping: "AgX", // "ACES" | "AgX" | "neutral" (r162+) | "none"
+  toneMapping: "RTX", // "ACES" | "RTX" | "AgX" | "neutral" (r162+) | "none"
   exposure: robot.cameras[0]?.userData.usdCamera, // number, or a UsdGeomCamera
 });
+```
+
+`"RTX"` (M40) gives the colors of Isaac Sim: it applies an ACES curve to each
+color channel by itself, so paint keeps its hue where three's `"ACES"` turns a
+bright green yellowish and an orange pale. Both are equally bright at the same
+exposure. It fills in three's `CustomToneMapping`, so call it before the first
+frame; an `OutputPass` applies it from r173 on. A `WebGPURenderer` has to learn
+the curve first:
+
+```ts
+import { registerRtxToneMapping } from "three-usd-robot/nodes";
+
+registerRtxToneMapping(renderer);
+applyRenderDefaults(renderer, { toneMapping: "RTX" });
 ```
 
 An `exposure` given as a camera description applies its USD 24.11 linear
@@ -208,10 +285,27 @@ physically authored stage (`lightIntensityScale: 1` plus real photographic
 camera values) land in range. The helper only switches things on or assigns
 what you pass; `shadows: false` merely skips enabling shadow maps.
 
-Post-processing (GTAO / SSGI / SSR / TAA / bloom) deliberately stays out of
-the library — compose three's own passes in your app. The Vite example ships
-the recipe: `RenderPass → GTAOPass → OutputPass`, toggled from its Lighting
-panel.
+Post-processing (ambient occlusion / SSGI / SSR / TAA / bloom) deliberately
+stays out of the library — compose passes in your app. For ambient occlusion on
+`WebGLRenderer`, three.js dropped its own passes (`GTAOPass`, `SAOPass`,
+`SSAOPass`) in r188. The Vite example has one to copy, a single file that runs
+on every three release this library supports:
+[`ambientOcclusionPass.ts`](../examples/vite-usd-inspector/src/ambientOcclusionPass.ts).
+It reads positions and normals from the depth buffer of the `RenderPass` instead
+of drawing the scene a second time; a frame of the demo cell takes 2.3 ms with
+it and took 4.2 ms with `GTAOPass`.
+
+```ts
+const target = new THREE.WebGLRenderTarget(width, height, {
+  type: THREE.HalfFloatType,
+  samples: 4,
+  depthTexture: new THREE.DepthTexture(width, height),
+});
+const composer = new EffectComposer(renderer, target);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new AmbientOcclusionPass(camera));
+composer.addPass(new OutputPass());
+```
 
 ## Renderer notes
 
@@ -222,30 +316,33 @@ panel.
   `three/addons/lights/RectAreaLightTexturesLib.js` (otherwise the light's
   node fails to compile).
 - A robot-only stage usually authors no lights at all — keep your own rig as a
-  fallback when `robot.lights.length === 0 && robot.domeLights.length === 0`
-  (the Vite example does exactly this, with a `RoomEnvironment` fallback for
-  the ambient and reflections, GTAO on an MSAA composer, and a lower
-  exposure for photometric stages).
-- Image-based lighting is never occluded by the scene: inside a closed room
-  the dome shines through the walls, whereas a ray tracer only lets it in
-  through openings. The Vite example applies the dome at 0.3× when a stage
-  brings fixtures (rect / disk / sphere lights) and no distant sun, with a
-  slider to change it; a path tracer (see the WebGPU example) resolves it
-  properly.
+  fallback when `robot.lights.length === 0 && robot.domeLights.length === 0`.
+  The Vite example uses the factory hall with its key light.
+- The two probes of [Cells and rooms](#cells-and-rooms-light-from-the-scene-itself)
+  need a `WebGLRenderer`. On WebGPU, dim the dome of an interior instead: the
+  WebGPU example applies it at 0.3× when a stage brings fixtures (rect / disk /
+  sphere lights) and no distant sun. Its path tracer resolves the light properly.
+- Every lamp with a shadow map is another draw of the scene. On a headset, load
+  with `areaLightShadows: false` and leave the shadows to one light.
 
 ## Measuring against Isaac Sim
 
-`scripts/reference/` holds the comparison harness (M32): calibration stages
-with one light each under `examples/vite-usd-inspector/public/calibration/`,
-`isaac_capture.py` to render them in Isaac Sim from a fixed camera,
-`capture_demo.py` for the same frame out of a demo, and `compare.py` for
-SSIM / ΔE / per-region luminance ratios — the exposure factor that would
-match the two. See `scripts/reference/README.md` for the protocol; the
-demos' exposure for photometric stages was set that way.
+`scripts/reference/` holds the comparison harness (M32, M39):
+
+- `thumbnails.py` captures eight official Isaac assets the way NVIDIA's RTX
+  thumbnails show them and scores how far their colors are apart. The scores of
+  this version are in `thumbnails.json`, to notice when a change makes one worse.
+- For one light at a time there are calibration stages under
+  `examples/vite-usd-inspector/public/calibration/`, `isaac_capture.py` to render
+  them in Isaac Sim from a fixed camera, `capture_demo.py` for the same frame out
+  of a demo, and `compare.py` for SSIM / ΔE / per-region luminance ratios — the
+  exposure factor that would match the two. The demos' exposure was set that way.
+
+See `scripts/reference/README.md` for the protocol.
 
 ## Out of scope (for now)
 
-Mesh lights (`LightAPI` on gprims), light filters and linking, non-latlong
-dome texture formats, UDIM texture sets beyond the tile-1001 fallback, and
-post-processing passes (app-side; see Render defaults above). `UsdGeomCamera`
-support is in the [runtime guide](./runtime.md#cameras-usdgeomcamera).
+Mesh lights (`LightAPI` on gprims), light filters and linking, IES profiles,
+non-latlong dome texture formats, and post-processing passes (app-side; see
+Render defaults above). `UsdGeomCamera` support is in the
+[runtime guide](./runtime.md#cameras-usdgeomcamera).

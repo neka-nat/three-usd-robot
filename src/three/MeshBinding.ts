@@ -3,10 +3,9 @@
  * `Sphere` / `Cylinder` / `Capsule` / `Cone`) — to Three.js geometry and
  * attaches them under the robot's link objects.
  *
- * Meshes are triangulated with a simple fan. Primvars (`st` UV sets, `normals`,
- * `displayColor`) resolve with USD interpolation semantics — `:indices`
- * de-referencing, vertex vs faceVarying (de-indexed) layouts, multiple UV
- * channels. Solids tessellate from their schema attributes. Geometry is left
+ * Primvars (`st` UV sets, `normals`, `displayColor`) resolve with USD
+ * interpolation semantics — `:indices` de-referencing, vertex vs uniform /
+ * faceVarying (de-indexed) layouts, multiple UV channels. Solids tessellate from their schema attributes. Geometry is left
  * in stage units; the global `metersPerUnit` scale is applied at the root in M9.
  */
 
@@ -20,18 +19,33 @@ import {
   isInvisible,
   isNonVisualPurpose,
   isRenderableGprim,
+  iterDrawnDescendants,
 } from "../schemas/usdGeom.js";
 import type { Prim } from "../usd/Prim.js";
 import type { Stage } from "../usd/Stage.js";
 import type { MdlModuleProvider } from "../usd/mdl/parseMdl.js";
-import { computeLocalTransform } from "../usd/xformOps.js";
+import { computeLocalTransform, computeWorldTransform } from "../usd/xformOps.js";
 import {
+  type ColorMask,
+  type PaintLayer,
   type ResolveMaterialOptions,
+  type ResolvedMaterial,
   type ResolvedTexture,
+  type SurfacePreference,
   resolveBoundMaterial,
 } from "./MaterialBinding.js";
+import { buildPointInstancerObject } from "./PointInstancerBinding.js";
+import {
+  type ChannelRemap,
+  type TexelMath,
+  TexelMathPhysicalMaterial,
+  TexelMathStandardMaterial,
+  needsTexelMath,
+} from "./TexelMath.js";
 import type { TextureProvider } from "./TextureBinding.js";
 import type { ThreeUsdRobot } from "./ThreeUsdRobot.js";
+import { triangulateFaces } from "./triangulate.js";
+import { projectUvs } from "./uvProjection.js";
 
 export type MeshKind = "visual" | "collision";
 
@@ -45,21 +59,9 @@ export type MaterialFactory = (prim: Prim, stage: Stage) => THREE.Material | nul
 
 const DEFAULT_COLOR = 0x9a9a9a;
 
-export type BindMeshesOptions = {
+export type BindMeshesOptions = BuildGprimOptions & {
   loadVisuals?: boolean;
   loadCollisions?: boolean;
-  /** Resolves diffuse texture asset paths to `THREE.Texture` (M-tex). */
-  textureProvider?: TextureProvider;
-  /** Render `BasisCurves` with authored `widths` as tube meshes (M18). */
-  curveTubes?: boolean;
-  /** Receives fidelity diagnostics (channel-packing mismatches, M19). */
-  onWarn?: (message: string) => void;
-  /** Parsed `.mdl` modules for MDL material family/value resolution (M20). */
-  mdl?: MdlModuleProvider;
-  /** Overrides material creation for mesh-like gprims (M22). */
-  materialFactory?: MaterialFactory;
-  /** Flag visual meshes `castShadow` / `receiveShadow` (M25). */
-  shadows?: boolean;
 };
 
 /** Interpolation domain of a resolved primvar (UsdGeom tokens; `varying` ⇒ `vertex`). */
@@ -166,14 +168,26 @@ function displayColorPrimvar(meshPrim: Prim): ResolvedPrimvar | null {
 }
 
 /**
+ * The mesh's authored normals, unless they are too few for their domain. A
+ * single value holds for the whole mesh: a flat panel of a CAD part.
+ */
+function meshNormals(meshPrim: Prim, lens: MeshLens): ResolvedPrimvar | null {
+  const normals =
+    readPrimvar(meshPrim, "primvars:normals", isVec3Array, lens) ??
+    readPrimvar(meshPrim, "normals", isVec3Array, lens);
+  return normals?.interpolation === "constant" && normals.values.length > 1 ? null : normals;
+}
+
+/**
  * Build a `BufferGeometry` from a Mesh prim, or `null` if it has no points.
  *
  * Primvars resolve with full interpolation semantics (M19): `:indices` arrays
  * are de-referenced, vertex-interpolated `st` sets / `normals` /
- * `displayColor` bind onto the shared vertices, and any faceVarying primvar
- * (or per-face color) switches the mesh to a de-indexed layout where every
- * face corner owns its vertex. Extra UV sets become `uv1`, `uv2`, … in
- * {@link meshUvSetNames} order.
+ * `displayColor` bind onto the shared vertices, and any primvar with a value
+ * per face or per face corner switches the mesh to a de-indexed layout where
+ * every face corner owns its vertex. Extra UV sets become `uv1`, `uv2`, … in
+ * {@link meshUvSetNames} order. Triangles wind counter-clockwise whatever the
+ * mesh's `orientation`, and concave faces keep their outline (M42).
  *
  * When the mesh carries `materialBind` face subsets, the triangles are ordered
  * subset by subset and a geometry group is added for each — so the mesh can be
@@ -197,197 +211,120 @@ export function buildMeshGeometry(meshPrim: Prim): THREE.BufferGeometry | null {
   const uvSets = meshUvSetNames(meshPrim).map((set) =>
     readPrimvar(meshPrim, `primvars:${set}`, isVec2Array, lens),
   );
-  const normals =
-    readPrimvar(meshPrim, "primvars:normals", isVec3Array, lens) ??
-    readPrimvar(meshPrim, "normals", isVec3Array, lens);
+  const normals = meshNormals(meshPrim, lens);
   const color = displayColorPrimvar(meshPrim);
 
-  // Face-varying data (or per-face color) cannot live on shared vertices.
-  const expand =
-    counts !== null &&
-    indices !== null &&
-    ([...uvSets, normals].some((p) => p?.interpolation === "faceVarying") ||
-      color?.interpolation === "faceVarying" ||
-      color?.interpolation === "uniform");
+  const geometry = new THREE.BufferGeometry();
+  if (!counts || !indices) {
+    if (indices) geometry.setIndex(indices.slice());
+    addSharedVertices(geometry, points, uvSets, normals, color);
+    return geometry;
+  }
 
-  return expand
-    ? buildExpandedGeometry(meshPrim, points, counts!, indices!, uvSets, normals, color)
-    : buildIndexedGeometry(meshPrim, points, counts, indices, uvSets, normals, color);
+  const leftHanded = meshPrim.GetAttribute("orientation").Get() === "leftHanded";
+  const { corners, faces, groups } = triangulateFaces(
+    { points, counts, indices, leftHanded },
+    getMaterialSubsets(meshPrim),
+  );
+  for (const g of groups) geometry.addGroup(g.start, g.count, g.materialIndex);
+
+  // A value per face or face corner cannot live on shared vertices.
+  const perFace = [...uvSets, normals, color].some(
+    (p) => p?.interpolation === "faceVarying" || p?.interpolation === "uniform",
+  );
+  if (perFace) {
+    addCornerVertices(geometry, points, indices, corners, faces, uvSets, normals, color);
+  } else {
+    const index = new (points.length > 65535 ? Uint32Array : Uint16Array)(corners.length);
+    for (const [i, corner] of corners.entries()) index[i] = indices[corner]!;
+    geometry.setIndex(new THREE.BufferAttribute(index, 1));
+    addSharedVertices(geometry, points, uvSets, normals, color);
+  }
+  return geometry;
 }
 
-/** Shared-vertex (indexed) layout: all primvars are per-vertex or absent. */
-function buildIndexedGeometry(
-  meshPrim: Prim,
+/** One vertex per point: every primvar is per point, constant or absent. */
+function addSharedVertices(
+  geometry: THREE.BufferGeometry,
   points: Vec3[],
-  counts: number[] | null,
-  indices: number[] | null,
   uvSets: (ResolvedPrimvar | null)[],
   normals: ResolvedPrimvar | null,
   color: ResolvedPrimvar | null,
-): THREE.BufferGeometry {
-  const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute("position", new THREE.Float32BufferAttribute(flat3(points), 3));
-
-  if (counts && indices) {
-    const subsets = getMaterialSubsets(meshPrim);
-    if (subsets.length > 0) {
-      geometry.setIndex(triangulateBySubset(geometry, counts, indices, subsets));
-    } else {
-      geometry.setIndex(triangulate(counts, indices));
-    }
-  } else if (indices) {
-    geometry.setIndex(indices.slice());
-  }
-
-  if (normals?.interpolation === "vertex") {
+): void {
+  const set = (name: string, values: number[][], size: number) => {
     geometry.setAttribute(
-      "normal",
-      new THREE.Float32BufferAttribute(flat3(normals.values.slice(0, points.length) as Vec3[]), 3),
+      name,
+      floatAttribute(points.length, size, (i) => values[i]),
     );
+  };
+  set("position", points, 3);
+  if (normals?.interpolation === "vertex") {
+    set("normal", normals.values, 3);
+  } else if (normals?.interpolation === "constant") {
+    set("normal", new Array(points.length).fill(normals.values[0]), 3);
   } else {
     geometry.computeVertexNormals();
   }
   for (const [i, uv] of uvSets.entries()) {
-    if (uv?.interpolation !== "vertex") continue;
-    geometry.setAttribute(
-      uvAttrName(i),
-      new THREE.Float32BufferAttribute(flat2(uv.values.slice(0, points.length) as Vec2[]), 2),
-    );
+    if (uv?.interpolation === "vertex") set(uvAttrName(i), uv.values, 2);
   }
-  if (color?.interpolation === "vertex") {
-    geometry.setAttribute(
-      "color",
-      new THREE.Float32BufferAttribute(flat3(color.values.slice(0, points.length) as Vec3[]), 3),
-    );
-  }
-  return geometry;
+  if (color?.interpolation === "vertex") set("color", color.values, 3);
 }
 
 /**
- * De-indexed layout for faceVarying primvars: triangulate to face-corner
- * "slots", then emit one vertex per corner, sampling each primvar in its own
- * interpolation domain. Subset groups carry over in corner units.
+ * De-indexed layout: one vertex per triangle corner, sampling each primvar in
+ * its own interpolation domain.
  */
-function buildExpandedGeometry(
-  meshPrim: Prim,
+function addCornerVertices(
+  geometry: THREE.BufferGeometry,
   points: Vec3[],
-  counts: number[],
   indices: number[],
+  corners: Uint32Array,
+  faces: Uint32Array,
   uvSets: (ResolvedPrimvar | null)[],
   normals: ResolvedPrimvar | null,
   color: ResolvedPrimvar | null,
-): THREE.BufferGeometry {
-  const { slots, faces, groups } = triangulateToSlots(counts, getMaterialSubsets(meshPrim));
-
-  const sample = (p: ResolvedPrimvar, corner: number): number[] => {
-    switch (p.interpolation) {
-      case "faceVarying":
-        return p.values[slots[corner]!] ?? p.values[0]!;
-      case "vertex":
-        return p.values[indices[slots[corner]!]!] ?? p.values[0]!;
-      case "uniform":
-        return p.values[faces[corner]!] ?? p.values[0]!;
-      default:
-        return p.values[0]!;
-    }
+): void {
+  const set = (name: string, size: number, valueAt: (i: number) => number[] | undefined) => {
+    geometry.setAttribute(name, floatAttribute(corners.length, size, valueAt));
+  };
+  const setPrimvar = (name: string, size: number, { values, interpolation }: ResolvedPrimvar) => {
+    set(name, size, (i) => {
+      const corner = corners[i]!;
+      switch (interpolation) {
+        case "faceVarying":
+          return values[corner] ?? values[0];
+        case "vertex":
+          return values[indices[corner]!] ?? values[0];
+        case "uniform":
+          return values[faces[Math.floor(i / 3)]!] ?? values[0];
+        default:
+          return values[0];
+      }
+    });
   };
 
-  const geometry = new THREE.BufferGeometry();
-  const position = new Array<number>(slots.length * 3);
-  for (let c = 0; c < slots.length; c++) {
-    const v = points[indices[slots[c]!]!] ?? [0, 0, 0];
-    position[c * 3] = v[0];
-    position[c * 3 + 1] = v[1];
-    position[c * 3 + 2] = v[2];
-  }
-  geometry.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
-
+  set("position", 3, (i) => points[indices[corners[i]!]!]);
   for (const [i, uv] of uvSets.entries()) {
-    if (!uv || uv.interpolation === "constant") continue;
-    const out = new Array<number>(slots.length * 2);
-    for (let c = 0; c < slots.length; c++) {
-      const t = sample(uv, c);
-      out[c * 2] = t[0] ?? 0;
-      out[c * 2 + 1] = t[1] ?? 0;
-    }
-    geometry.setAttribute(uvAttrName(i), new THREE.Float32BufferAttribute(out, 2));
+    if (uv && uv.interpolation !== "constant") setPrimvar(uvAttrName(i), 2, uv);
   }
-
-  const emitVec3 = (p: ResolvedPrimvar, name: string) => {
-    const out = new Array<number>(slots.length * 3);
-    for (let c = 0; c < slots.length; c++) {
-      const t = sample(p, c);
-      out[c * 3] = t[0] ?? 0;
-      out[c * 3 + 1] = t[1] ?? 0;
-      out[c * 3 + 2] = t[2] ?? 0;
-    }
-    geometry.setAttribute(name, new THREE.Float32BufferAttribute(out, 3));
-  };
-  if (normals && normals.interpolation !== "constant") emitVec3(normals, "normal");
+  if (normals) setPrimvar("normal", 3, normals);
   else geometry.computeVertexNormals();
-  if (color && color.interpolation !== "constant") emitVec3(color, "color");
-
-  for (const g of groups) geometry.addGroup(g.start, g.count, g.materialIndex);
-  return geometry;
+  if (color && color.interpolation !== "constant") setPrimvar("color", 3, color);
 }
 
-/**
- * Triangulate faces into corner-slot triples (subset by subset, unassigned
- * faces last — the ordering contract of {@link triangulateBySubset}), keeping
- * the owning face of every corner and the subset group ranges.
- */
-function triangulateToSlots(
-  faceVertexCounts: number[],
-  subsets: MaterialSubset[],
-): {
-  slots: number[];
-  faces: number[];
-  groups: { start: number; count: number; materialIndex: number }[];
-} {
-  const faceStart: number[] = [];
-  let offset = 0;
-  for (const count of faceVertexCounts) {
-    faceStart.push(offset);
-    offset += count;
+/** A float attribute of `count` items; a missing value or component reads as 0. */
+function floatAttribute(
+  count: number,
+  size: number,
+  valueAt: (index: number) => readonly number[] | undefined,
+): THREE.BufferAttribute {
+  const array = new Float32Array(count * size);
+  for (let i = 0; i < count; i++) {
+    const value = valueAt(i);
+    for (let k = 0; k < size; k++) array[i * size + k] = value?.[k] ?? 0;
   }
-
-  const slots: number[] = [];
-  const faces: number[] = [];
-  const emit = (face: number) => {
-    const start = faceStart[face]!;
-    const count = faceVertexCounts[face]!;
-    for (let k = 2; k < count; k++) {
-      slots.push(start, start + k - 1, start + k);
-      faces.push(face, face, face);
-    }
-  };
-
-  const groups: { start: number; count: number; materialIndex: number }[] = [];
-  if (subsets.length === 0) {
-    for (let face = 0; face < faceVertexCounts.length; face++) emit(face);
-    return { slots, faces, groups };
-  }
-
-  const claimed = new Uint8Array(faceVertexCounts.length);
-  for (const [index, subset] of subsets.entries()) {
-    const begin = slots.length;
-    for (const face of subset.faces) {
-      if (face < 0 || face >= faceVertexCounts.length || claimed[face]) continue;
-      claimed[face] = 1;
-      emit(face);
-    }
-    if (slots.length > begin) {
-      groups.push({ start: begin, count: slots.length - begin, materialIndex: index });
-    }
-  }
-  const begin = slots.length;
-  for (let face = 0; face < faceVertexCounts.length; face++) {
-    if (!claimed[face]) emit(face);
-  }
-  if (slots.length > begin) {
-    groups.push({ start: begin, count: slots.length - begin, materialIndex: subsets.length });
-  }
-  return { slots, faces, groups };
+  return new THREE.BufferAttribute(array, size);
 }
 
 /**
@@ -439,6 +376,13 @@ export type BuildGprimOptions = {
   onWarn?: (message: string) => void;
   /** Parsed `.mdl` modules for MDL material family/value resolution (M20). */
   mdl?: MdlModuleProvider;
+  /** Surface output to read when a material has several (default `"mdl"`, M39). */
+  surfacePreference?: SurfacePreference;
+  /**
+   * Resolved materials shared between gprims of one stage (M39). The robot and
+   * scene binders make their own when absent.
+   */
+  materialCache?: Map<string, ResolvedMaterial | undefined>;
   /** Overrides material creation for mesh-like gprims (M22). */
   materialFactory?: MaterialFactory;
   /**
@@ -454,7 +398,8 @@ export type BuildGprimOptions = {
  * `Mesh` and the parametric solids become a `THREE.Mesh` (via
  * {@link buildGprimGeometry} + {@link buildMeshMaterials}), `Points` a
  * `THREE.Points`, and `BasisCurves` a `THREE.Group` holding one line — or,
- * with {@link BuildGprimOptions.curveTubes}, one tube mesh — per curve.
+ * with {@link BuildGprimOptions.curveTubes}, one tube mesh — per curve. A
+ * `PointInstancer` becomes a `THREE.Group` of `THREE.InstancedMesh`es (M42).
  * Returns `null` for unsupported prim types and degenerate geometry.
  */
 export function buildGprimObject(
@@ -464,23 +409,80 @@ export function buildGprimObject(
 ): THREE.Object3D | null {
   switch (prim.GetTypeName()) {
     case "Points":
-      return buildPointsObject(prim, stage, options.mdl);
+      return buildPointsObject(prim, stage, resolveOptionsOf(options));
     case "BasisCurves":
-      return buildBasisCurvesObject(prim, stage, options.curveTubes ?? false, options.mdl);
+      return buildBasisCurvesObject(
+        prim,
+        stage,
+        options.curveTubes ?? false,
+        resolveOptionsOf(options),
+      );
+    case "PointInstancer":
+      if (!stage) return null;
+      return buildPointInstancerObject(prim, stage, (gprim) =>
+        buildGprimObject(gprim, stage, options),
+      );
     default: {
       const geometry = buildGprimGeometry(prim);
       if (!geometry) return null;
       // The factory (M22) replaces the whole material; `null` means "not mine".
       const custom = stage && options.materialFactory ? options.materialFactory(prim, stage) : null;
-      const mesh = new THREE.Mesh(
-        geometry,
-        custom ??
-          buildMeshMaterials(prim, stage, options.textureProvider, options.onWarn, options.mdl),
-      );
+      const mesh = custom
+        ? new THREE.Mesh(geometry, custom)
+        : buildDefaultMesh(prim, geometry, stage, options);
       if (options.shadows) applyShadowFlags(mesh);
       return mesh;
     }
   }
+}
+
+function buildDefaultMesh(
+  prim: Prim,
+  geometry: THREE.BufferGeometry,
+  stage: Stage | undefined,
+  options: BuildGprimOptions,
+): THREE.Mesh {
+  const resolution = resolveOptionsOf({ materialCache: new Map(), ...options });
+  const { textureProvider, onWarn, mdl } = options;
+  return new THREE.Mesh(
+    stage ? withProjectedUvs(geometry, prim, stage, resolution) : geometry,
+    buildMeshMaterials(prim, stage, textureProvider, onWarn, mdl, resolution),
+  );
+}
+
+/** Lay out the parts whose material projects its textures (OmniPBR `project_uvw`, M42). */
+function withProjectedUvs(
+  geometry: THREE.BufferGeometry,
+  prim: Prim,
+  stage: Stage,
+  resolution: ResolveMaterialOptions,
+): THREE.BufferGeometry {
+  const subsets = getMaterialSubsets(prim).map((subset) => subset.prim);
+  const projections = [...subsets, prim].map(
+    (binding) => resolveBoundMaterial(stage, binding, resolution)?.projection,
+  );
+  let projected = geometry;
+  for (const space of new Set(projections)) {
+    if (!space) continue;
+    const toSpace = new THREE.Matrix4();
+    if (space === "world") toSpace.fromArray(computeWorldTransform(prim));
+    const ranges =
+      subsets.length > 0
+        ? geometry.groups.filter((group) => projections[group.materialIndex ?? 0] === space)
+        : undefined;
+    projected = projectUvs(projected, toSpace, ranges);
+  }
+  return projected;
+}
+
+function resolveOptionsOf(options: BuildGprimOptions): ResolveMaterialOptions {
+  const { mdl, surfacePreference, materialCache, onWarn } = options;
+  return {
+    ...(mdl ? { mdl } : {}),
+    ...(surfacePreference ? { surfacePreference } : {}),
+    ...(materialCache ? { cache: materialCache } : {}),
+    ...(onWarn ? { onWarn } : {}),
+  };
 }
 
 /**
@@ -504,10 +506,10 @@ function applyShadowFlags(mesh: THREE.Mesh): void {
 function resolveFlatColor(
   prim: Prim,
   stage?: Stage,
-  mdl?: MdlModuleProvider,
+  options: ResolveMaterialOptions = {},
 ): { color: THREE.Color; opacity: number; name?: string } {
   const color = new THREE.Color(DEFAULT_COLOR);
-  const bound = stage ? resolveBoundMaterial(stage, prim, mdl ? { mdl } : {}) : undefined;
+  const bound = stage ? resolveBoundMaterial(stage, prim, options) : undefined;
   if (bound?.color) {
     color.setRGB(bound.color[0], bound.color[1], bound.color[2]);
   } else {
@@ -540,7 +542,7 @@ function meanWidth(prim: Prim): number | undefined {
 function buildPointsObject(
   prim: Prim,
   stage?: Stage,
-  mdl?: MdlModuleProvider,
+  options?: ResolveMaterialOptions,
 ): THREE.Points | null {
   const points = prim.GetAttribute("points").Get();
   if (!isVec3Array(points) || points.length === 0) return null;
@@ -548,7 +550,7 @@ function buildPointsObject(
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.Float32BufferAttribute(flat3(points), 3));
 
-  const flat = resolveFlatColor(prim, stage, mdl);
+  const flat = resolveFlatColor(prim, stage, options);
   const material = new THREE.PointsMaterial({ color: flat.color });
   if (flat.opacity < 1) {
     material.transparent = true;
@@ -671,7 +673,7 @@ function buildBasisCurvesObject(
   prim: Prim,
   stage: Stage | undefined,
   curveTubes: boolean,
-  mdl?: MdlModuleProvider,
+  options?: ResolveMaterialOptions,
 ): THREE.Object3D | null {
   const points = prim.GetAttribute("points").Get();
   const counts = prim.GetAttribute("curveVertexCounts").Get();
@@ -681,7 +683,7 @@ function buildBasisCurvesObject(
   const basisName = prim.GetAttribute("basis").Get() ?? "bezier";
   const periodic = prim.GetAttribute("wrap").Get() === "periodic";
 
-  const flat = resolveFlatColor(prim, stage, mdl);
+  const flat = resolveFlatColor(prim, stage, options);
   const width = meanWidth(prim);
   const asTubes = curveTubes && width !== undefined && width > 0;
 
@@ -741,6 +743,33 @@ function orientSpine(geometry: THREE.BufferGeometry, prim: Prim): THREE.BufferGe
   return geometry.rotateX(Math.PI / 2);
 }
 
+/** The UDIM tiles the given faces (default: all) lie on, told by the middle of each face. */
+function readUdimTiles(meshPrim: Prim, uvSet: string | undefined, faces?: number[]): number[] {
+  const counts = meshPrim.GetAttribute("faceVertexCounts").Get();
+  const indices = meshPrim.GetAttribute("faceVertexIndices").Get();
+  const uv = uvSet && readPrimvar(meshPrim, `primvars:${uvSet}`, isVec2Array, meshLens(meshPrim));
+  if (!uv || !isNumberArray(counts) || !isNumberArray(indices)) return [1001];
+  const wanted = faces && new Set(faces);
+  const tiles = new Set<number>();
+  let next = 0;
+  for (const [face, count] of counts.entries()) {
+    const start = next;
+    next += count;
+    if (wanted && !wanted.has(face)) continue;
+    let [u, v] = [0, 0];
+    for (let corner = start; corner < next; corner++) {
+      const at = uv.interpolation === "faceVarying" ? corner : indices[corner]!;
+      u += uv.values[at]?.[0] ?? 0;
+      v += uv.values[at]?.[1] ?? 0;
+    }
+    const [column, row] = [Math.floor(u / count), Math.floor(v / count)];
+    if (column >= 0 && column < 10 && row >= 0) tiles.add(1001 + column + 10 * row);
+  }
+  return tiles.size > 0 ? [...tiles] : [1001];
+}
+
+type MaterialResolution = Pick<ResolveMaterialOptions, "surfacePreference" | "cache">;
+
 /**
  * Build a material for a gprim. Color priority: bound `UsdShade` material
  * (when `stage` is given) → `primvars:displayColor` → default gray. Textures
@@ -755,123 +784,147 @@ export function buildMeshMaterial(
   textures?: TextureProvider,
   /** Resolve the material binding from here instead (a `GeomSubset`). */
   bindingPrim?: Prim,
-  /** Receives fidelity diagnostics (channel-packing mismatches, M19). */
+  /** Receives fidelity diagnostics (M19). */
   onWarn?: (message: string) => void,
   /** Parsed `.mdl` modules for MDL material family/value resolution (M20). */
   mdl?: MdlModuleProvider,
+  /** Which surface to read, and results shared between meshes (M39). */
+  resolution: MaterialResolution = {},
 ): THREE.Material {
-  const color = new THREE.Color(DEFAULT_COLOR);
-  let opacity = 1;
-  let vertexColors = false;
-
-  const resolveOptions: ResolveMaterialOptions = {
+  const options: ResolveMaterialOptions = {
+    ...resolution,
     ...(mdl ? { mdl } : {}),
     ...(onWarn ? { onWarn } : {}),
   };
-  const bound = stage
-    ? resolveBoundMaterial(stage, bindingPrim ?? meshPrim, resolveOptions)
-    : undefined;
-  if (bound?.color) {
-    color.setRGB(bound.color[0], bound.color[1], bound.color[2]);
-  } else {
-    const displayColor = displayColorPrimvar(meshPrim);
-    if (displayColor && displayColor.interpolation !== "constant") {
-      // Per-vertex / per-face displayColor → vertex colors; the geometry
-      // builder authors the matching `color` attribute.
-      vertexColors = true;
-      color.setRGB(1, 1, 1);
-    } else if (displayColor?.values[0]) {
-      const [r, g, b] = displayColor.values[0];
-      color.setRGB(r ?? 0, g ?? 0, b ?? 0);
-    }
-  }
-  if (bound?.opacity !== undefined) opacity = bound.opacity;
+  const bound: ResolvedMaterial =
+    (stage && resolveBoundMaterial(stage, bindingPrim ?? meshPrim, options)) || {};
 
   // Resolve a channel's `THREE.Texture`, forwarding its wrap modes, UV-set
-  // channel, colorspace, and `UsdTransform2d` (the `UsdUVTexture
-  // .inputs:scale`/`bias` are folded into the material factors below, not the
-  // sampler). `inputs:sourceColorSpace` overrides the per-channel default.
+  // channel, colorspace and UV transform. An authored color space overrides
+  // the per-channel default; `fallback` stands in for an unloadable image.
   const uvSetNames = meshUvSetNames(meshPrim);
-  const tex = (rt: ResolvedTexture | undefined, cs: "srgb" | "linear") => {
+  const isBindingSubset = ({ prim }: MaterialSubset) => prim.GetPath() === bindingPrim?.GetPath();
+  const tilesOfChannel = new Map<number, number[]>();
+  const udimTiles = (channel: number) => {
+    let tiles = tilesOfChannel.get(channel);
+    if (!tiles) {
+      const faces = bindingPrim && getMaterialSubsets(meshPrim).find(isBindingSubset)?.faces;
+      tiles = readUdimTiles(meshPrim, uvSetNames[channel], faces);
+      tilesOfChannel.set(channel, tiles);
+    }
+    return tiles;
+  };
+  const tex = (
+    rt: ResolvedTexture | undefined,
+    cs: "srgb" | "linear",
+    fallback: readonly [number, number, number],
+  ) => {
     if (!rt || !textures) return null;
-    const channel = rt.uvChannel ?? (rt.uvSet ? Math.max(uvSetNames.indexOf(rt.uvSet), 0) : 0);
+    // Projected coordinates take the place of the first UV set.
+    const channel = bound.projection
+      ? 0
+      : (rt.uvChannel ?? (rt.uvSet ? Math.max(uvSetNames.indexOf(rt.uvSet), 0) : 0));
     const colorSpace =
       rt.sourceColorSpace === "raw" ? "linear" : rt.sourceColorSpace === "sRGB" ? "srgb" : cs;
     return textures(rt.path, {
       colorSpace,
+      fallback,
+      ...(rt.resolvedPath !== undefined ? { resolvedPath: rt.resolvedPath } : {}),
       ...(rt.wrapS ? { wrapS: rt.wrapS } : {}),
       ...(rt.wrapT ? { wrapT: rt.wrapT } : {}),
       ...(rt.transform ? { transform: rt.transform } : {}),
       ...(channel > 0 ? { channel } : {}),
+      ...(/<UDIM>/i.test(rt.path) ? { udimTiles: udimTiles(channel) } : {}),
     });
   };
 
-  // three.js samples fixed channels from packed maps (glTF convention). A
-  // network wired to a different single-channel output can't be honoured
-  // without repacking — surface it instead of sampling silently wrong data.
-  if (onWarn) {
-    const packed = [
-      [bound?.roughnessTexture, "g", "roughness"],
-      [bound?.metalnessTexture, "b", "metalness"],
-      [bound?.occlusionTexture, "r", "occlusion"],
-    ] as const;
-    for (const [rt, expected, label] of packed) {
-      const channel = rt?.outputChannel;
-      if (channel && channel !== "rgb" && channel !== expected) {
-        onWarn(
-          `${meshPrim.GetPath()}: ${label} reads outputs:${channel}, but three.js samples the "${expected}" channel of the map — repack the texture to the glTF ORM layout`,
-        );
-      }
-    }
+  const math: TexelMath = {};
+
+  // Base color. A color map replaces the constant and the displayColor, which
+  // then only stand in for an image that cannot be loaded.
+  const plain = plainColor(bound, meshPrim);
+  const tint: Vec3 = bound.tint ?? [1, 1, 1];
+  const map = tex(
+    bound.colorTexture,
+    "srgb",
+    plain.color.map((v, i) => (tint[i] ? v / tint[i] : 0)) as Vec3,
+  );
+  const color = new THREE.Color().setRGB(
+    ...(map ? tint : plain.vertexColors ? WHITE : plain.color),
+  );
+  if (map && bound.colorTransform) {
+    const { matrix, offset } = bound.colorTransform;
+    math.colorTransform = {
+      matrix: new THREE.Matrix3().fromArray(matrix).transpose(),
+      offset: new THREE.Vector3(...offset),
+    };
+  }
+  const mask = tex(bound.colorMask?.texture, "linear", [0, 0, 0]);
+  if (mask && bound.colorMask) math.colorMask = { texture: mask, ...paintLayers(bound.colorMask) };
+
+  // Roughness / metalness: three multiplies factor × the map's G / B channel;
+  // other channels and value ranges go through the shader (M39). Unauthored
+  // constants fall back to the UsdPreviewSurface / OmniPBR spec defaults
+  // (roughness 0.5, metallic 0 — M29).
+  const roughnessMap = tex(bound.roughnessTexture, "linear", [0.5, 0.5, 0.5]);
+  const metalnessMap = tex(bound.metalnessTexture, "linear", [0, 0, 0]);
+  let roughness = bound.roughness ?? 0.5;
+  let metalness = bound.metalness ?? 0;
+  if (roughnessMap) {
+    const { factor, remap } = scalarMap(bound.roughnessTexture, bound.roughnessRange, "g");
+    roughness = factor;
+    if (remap) math.roughness = remap;
+  }
+  if (metalnessMap) {
+    const { factor, remap } = scalarMap(bound.metalnessTexture, bound.metalnessRange, "b");
+    metalness = factor;
+    if (remap) math.metalness = remap;
   }
 
-  const map = tex(bound?.colorTexture, "srgb");
-  // `inputs:scale` on the diffuse texture tints the map; otherwise pass through.
-  // OmniPBR's albedo brightness / tint (M29) multiply on top.
-  if (map) {
-    const s = bound?.colorTexture?.scale;
-    if (s) color.setRGB(s[0], s[1], s[2]);
-    else color.setRGB(1, 1, 1);
-    const t = bound?.tint;
-    if (t) color.multiply(new THREE.Color(t[0], t[1], t[2]));
-  }
-  const normalMap = tex(bound?.normalTexture, "linear");
-  const roughnessMap = tex(bound?.roughnessTexture, "linear");
-  const metalnessMap = tex(bound?.metalnessTexture, "linear");
-  const aoMap = tex(bound?.occlusionTexture, "linear");
-  const emissiveMap = tex(bound?.emissiveTexture, "srgb");
+  const aoMap = tex(bound.occlusionTexture, "linear", [1, 1, 1]);
+  const aoChannel = channelWeights(bound.occlusionTexture, "r");
+  if (aoMap && aoChannel) math.occlusion = aoChannel;
 
-  // A scalar map's `inputs:scale[0]` (or an authored constant) becomes three's
-  // factor; three multiplies factor × map, so default to 1 to pass it through.
-  // Unauthored constants fall back to the UsdPreviewSurface / OmniPBR spec
-  // defaults (roughness 0.5, metallic 0 — M29).
-  const metalness =
-    bound?.metalness ?? bound?.metalnessTexture?.scale?.[0] ?? (metalnessMap ? 1 : 0);
-  const roughness =
-    bound?.roughness ?? bound?.roughnessTexture?.scale?.[0] ?? (roughnessMap ? 1 : 0.5);
-
-  const emissive = new THREE.Color(0x000000);
-  if (bound?.emissiveColor) {
-    emissive.setRGB(bound.emissiveColor[0], bound.emissiveColor[1], bound.emissiveColor[2]);
-  } else if (emissiveMap) {
-    emissive.setRGB(1, 1, 1); // let the map drive emission
+  const normalMap = tex(bound.normalTexture, "linear", [0.5, 0.5, 1]);
+  const detailNormalMap = normalMap && tex(bound.detailNormalTexture, "linear", [0.5, 0.5, 1]);
+  if (detailNormalMap) {
+    const scale = new THREE.Vector2(...(bound.detailNormalScale ?? [1, 1]));
+    math.detailNormal = { texture: detailNormalMap, scale };
   }
+
+  const emissiveMap = tex(bound.emissiveTexture, "srgb", [0, 0, 0]);
+  const emissiveChannel = channelWeights(bound.emissiveTexture);
+  if (emissiveMap && emissiveChannel) math.emission = emissiveChannel;
+  const emissive = new THREE.Color().setRGB(
+    ...(bound.emissiveColor ?? (emissiveMap ? WHITE : BLACK)),
+  );
 
   // Opacity sourcing: a dedicated opacity texture → `alphaMap`; an opacity input
   // wired to the *same* image as the diffuse map → that map's own alpha channel
   // (no separate map needed). `opacityThreshold > 0` means alpha clip (a binary
   // cutout rendered in the opaque pass); otherwise sub-unit alpha blends.
-  const opacityTex = bound?.opacityTexture;
-  const sharesColorMap = !!(opacityTex && opacityTex.path === bound?.colorTexture?.path);
-  const alphaMap = sharesColorMap ? null : tex(opacityTex, "linear");
+  const opacity = bound.opacity ?? 1;
+  const opacityTexture = bound.opacityTexture;
+  const sharesColorMap =
+    opacityTexture !== undefined &&
+    sameImage(opacityTexture, bound.colorTexture) &&
+    (opacityTexture.outputChannel === undefined || opacityTexture.outputChannel === "a");
+  const alphaMap = sharesColorMap ? null : tex(opacityTexture, "linear", [1, 1, 1]);
+  if (alphaMap && opacityTexture) {
+    const weights =
+      opacityTexture.outputChannel === "rgb"
+        ? new THREE.Vector4(1 / 3, 1 / 3, 1 / 3, 0)
+        : channelWeights(opacityTexture, "g");
+    if (weights) math.opacity = weights;
+  }
   const hasAlphaSource = opacity < 1 || sharesColorMap || !!alphaMap;
-  const threshold = bound?.opacityThreshold;
+  const threshold = bound.opacityThreshold;
   const alphaTest = threshold !== undefined && threshold > 0 ? threshold : 0;
   // Alpha-clip masks render opaque (depth-written, discarded below the cutoff);
   // only true translucency uses the transparent/blended pass.
   const transparent = alphaTest === 0 && hasAlphaSource;
 
-  const doubleSided = meshPrim.GetAttribute("doubleSided").Get() === true;
+  const doubleSided = bound.doubleSided || meshPrim.GetAttribute("doubleSided").Get() === true;
   const params: THREE.MeshStandardMaterialParameters = {
     color,
     metalness,
@@ -879,7 +932,7 @@ export function buildMeshMaterial(
     emissive,
     transparent,
     opacity,
-    ...(vertexColors ? { vertexColors: true } : {}),
+    ...(!map && plain.vertexColors ? { vertexColors: true } : {}),
     ...(alphaTest > 0 ? { alphaTest } : {}),
     side: doubleSided ? THREE.DoubleSide : THREE.FrontSide,
     ...(map ? { map } : {}),
@@ -894,52 +947,43 @@ export function buildMeshMaterial(
   // UsdPreviewSurface / Omni-MDL physical inputs promote the material (M19 /
   // M20); plain assets keep getting the cheaper MeshStandardMaterial.
   const physical =
-    bound !== undefined &&
-    (bound.ior !== undefined ||
-      bound.clearcoat !== undefined ||
-      bound.clearcoatRoughness !== undefined ||
-      bound.specularColor !== undefined ||
-      bound.specularIntensity !== undefined ||
-      bound.transmission !== undefined ||
-      bound.clearcoatNormalTexture !== undefined);
-  const material = physical
-    ? new THREE.MeshPhysicalMaterial(params)
-    : new THREE.MeshStandardMaterial(params);
-  if (material instanceof THREE.MeshPhysicalMaterial && bound) {
+    bound.ior !== undefined ||
+    bound.clearcoat !== undefined ||
+    bound.clearcoatRoughness !== undefined ||
+    bound.specularColor !== undefined ||
+    bound.specularIntensity !== undefined ||
+    bound.transmission !== undefined ||
+    bound.clearcoatNormalTexture !== undefined;
+  const material = createMaterial(params, physical, math);
+  if (material instanceof THREE.MeshPhysicalMaterial) {
     if (bound.ior !== undefined) material.ior = bound.ior;
     if (bound.clearcoat !== undefined) material.clearcoat = bound.clearcoat;
     if (bound.clearcoatRoughness !== undefined)
       material.clearcoatRoughness = bound.clearcoatRoughness;
-    if (bound.specularColor) {
-      material.specularColor.setRGB(
-        bound.specularColor[0],
-        bound.specularColor[1],
-        bound.specularColor[2],
-      );
-    }
-    // OmniPBR `specular_level` (M29): 0.5 ≙ three's default F0 of 4 %.
+    if (bound.specularColor) material.specularColor.setRGB(...bound.specularColor);
+    // OmniPBR `specular_level` (M29).
     if (bound.specularIntensity !== undefined) material.specularIntensity = bound.specularIntensity;
     // OmniGlass (M20): a transmissive dielectric with a refraction volume.
     if (bound.transmission !== undefined) material.transmission = bound.transmission;
     if (bound.thickness !== undefined) material.thickness = bound.thickness;
-    const clearcoatNormalMap = tex(bound.clearcoatNormalTexture, "linear");
+    const clearcoatNormalMap = tex(bound.clearcoatNormalTexture, "linear", [0.5, 0.5, 1]);
     if (clearcoatNormalMap) {
       material.clearcoatNormalMap = clearcoatNormalMap;
       const s = bound.clearcoatNormalScale;
       if (s) material.clearcoatNormalScale.set(s[0], s[1]);
     }
   }
-  if (bound?.emissiveIntensity !== undefined) {
+  if (bound.emissiveIntensity !== undefined) {
     material.emissiveIntensity = bound.emissiveIntensity;
     // Photometric emission (Omniverse nits, M29) follows the stage's light
     // calibration — the loader rescales it once `lightIntensityScale` is known.
     if (bound.emissivePhotometric) material.userData.emissivePhotometric = true;
   }
   if (normalMap) {
-    if (bound?.normalScale) {
+    if (bound.normalScale) {
       // OmniPBR (M29): `bump_factor` with the DirectX-by-default green flip.
       material.normalScale.set(bound.normalScale[0], bound.normalScale[1]);
-    } else if (bound?.normalTexture?.scale) {
+    } else if (bound.normalTexture?.scale) {
       // UsdPreviewSurface normal maps author scale (2,2,2,1) / bias (−1,−1,−1,0)
       // to decode [0,1] → [−1,1]; three does that internally, so scale/2 is the
       // residual normalScale (the sign carries DirectX-style green flips).
@@ -947,11 +991,97 @@ export function buildMeshMaterial(
     }
   }
   // OmniPBR `ao_to_diffuse` (M29) weights the AO map (three: aoMapIntensity).
-  if (aoMap && bound?.occlusionStrength !== undefined)
+  if (aoMap && bound.occlusionStrength !== undefined)
     material.aoMapIntensity = bound.occlusionStrength;
   // Carry the USD material name so re-exports keep it (and dedupe by it).
-  if (bound?.name) material.name = bound.name;
+  if (bound.name) material.name = bound.name;
+  if (bound.simready) material.userData.simready = bound.simready;
   return material;
+}
+
+const WHITE: Vec3 = [1, 1, 1];
+const BLACK: Vec3 = [0, 0, 0];
+
+function createMaterial(
+  params: THREE.MeshStandardMaterialParameters,
+  physical: boolean,
+  math: TexelMath,
+): THREE.MeshStandardMaterial {
+  if (!needsTexelMath(math)) {
+    return physical
+      ? new THREE.MeshPhysicalMaterial(params)
+      : new THREE.MeshStandardMaterial(params);
+  }
+  const material = physical
+    ? new TexelMathPhysicalMaterial(params)
+    : new TexelMathStandardMaterial(params);
+  material.texelMath = math;
+  return material;
+}
+
+/** The mesh's color without textures: bound constant → `displayColor` → gray. */
+function plainColor(
+  bound: ResolvedMaterial,
+  meshPrim: Prim,
+): { color: Vec3; vertexColors: boolean } {
+  if (bound.color) return { color: bound.color, vertexColors: false };
+  const displayColor = displayColorPrimvar(meshPrim);
+  const [r, g, b] = displayColor?.values[0] ?? new THREE.Color(DEFAULT_COLOR).toArray();
+  return {
+    color: [r ?? 0, g ?? 0, b ?? 0],
+    // Per-vertex / per-face displayColor → vertex colors; the geometry
+    // builder authors the matching `color` attribute.
+    vertexColors: displayColor !== null && displayColor.interpolation !== "constant",
+  };
+}
+
+/** True when two references show the same image (at the same coordinates). */
+function sameImage(a: ResolvedTexture, b: ResolvedTexture | undefined): boolean {
+  return b !== undefined && (a.resolvedPath ?? a.path) === (b.resolvedPath ?? b.path);
+}
+
+const CHANNELS = ["r", "g", "b", "a"] as const;
+
+/** Weights picking a map's connected channel, or `undefined` for three's `native` one. */
+function channelWeights(
+  texture: ResolvedTexture | undefined,
+  native?: "r" | "g" | "b",
+): THREE.Vector4 | undefined {
+  const channel = texture?.outputChannel;
+  if (channel === undefined || channel === "rgb" || channel === native) return undefined;
+  return weightsOf(channel);
+}
+
+function weightsOf(channel: (typeof CHANNELS)[number]): THREE.Vector4 {
+  return new THREE.Vector4(...CHANNELS.map((c) => (c === channel ? 1 : 0)));
+}
+
+/** Express a map running over `range` as three's factor, with a shader remap where needed. */
+function scalarMap(
+  texture: ResolvedTexture | undefined,
+  range: [number, number] | undefined,
+  native: "g" | "b",
+): { factor: number; remap?: ChannelRemap } {
+  const [low, high] = range ?? [0, 1];
+  const factor = Math.max(low, high, 0);
+  const weights = channelWeights(texture, native);
+  if ((low === 0 && !weights) || factor === 0) return { factor };
+  const select = weights ?? weightsOf(native);
+  return {
+    factor,
+    remap: { select: select.multiplyScalar((high - low) / factor), bias: low / factor },
+  };
+}
+
+function paintLayers({ base, layers }: ColorMask): {
+  layers: THREE.Vector4[];
+  weights: THREE.Vector4;
+} {
+  const packed = ({ color, textured }: PaintLayer) => new THREE.Vector4(...color, textured ? 1 : 0);
+  return {
+    layers: [base, ...CHANNELS.map((channel) => layers[channel] ?? base)].map(packed),
+    weights: new THREE.Vector4(...CHANNELS.map((channel) => (layers[channel] ? 1 : 0))),
+  };
 }
 
 /**
@@ -967,14 +1097,7 @@ export function bindRobotMeshes(
 ): void {
   const loadVisuals = options.loadVisuals ?? true;
   const loadCollisions = options.loadCollisions ?? false;
-  const gprimOptions: BuildGprimOptions = {
-    ...(options.textureProvider ? { textureProvider: options.textureProvider } : {}),
-    ...(options.curveTubes ? { curveTubes: true } : {}),
-    ...(options.onWarn ? { onWarn: options.onWarn } : {}),
-    ...(options.mdl ? { mdl: options.mdl } : {}),
-    ...(options.materialFactory ? { materialFactory: options.materialFactory } : {}),
-    ...(options.shadows ? { shadows: true } : {}),
-  };
+  const gprimOptions: BuildGprimOptions = { materialCache: new Map(), ...options };
 
   for (const [key, link] of Object.entries(desc.links)) {
     const linkObj = robot3d.getLinkObject(key);
@@ -1013,14 +1136,7 @@ export function bindSceneMeshes(
   stage: Stage,
   robot3d: ThreeUsdRobot,
   desc: RobotDescription,
-  options: {
-    textureProvider?: TextureProvider;
-    curveTubes?: boolean;
-    onWarn?: (message: string) => void;
-    mdl?: MdlModuleProvider;
-    materialFactory?: MaterialFactory;
-    shadows?: boolean;
-  } = {},
+  options: BuildGprimOptions = {},
 ): number {
   const owned = new Set<string>();
   for (const link of Object.values(desc.links)) {
@@ -1048,17 +1164,10 @@ export function bindSceneMeshes(
     return node;
   };
 
-  const gprimOptions: BuildGprimOptions = {
-    ...(options.textureProvider ? { textureProvider: options.textureProvider } : {}),
-    ...(options.curveTubes ? { curveTubes: true } : {}),
-    ...(options.onWarn ? { onWarn: options.onWarn } : {}),
-    ...(options.mdl ? { mdl: options.mdl } : {}),
-    ...(options.materialFactory ? { materialFactory: options.materialFactory } : {}),
-    ...(options.shadows ? { shadows: true } : {}),
-  };
+  const gprimOptions: BuildGprimOptions = { materialCache: new Map(), ...options };
 
   let attached = 0;
-  for (const prim of stage.Traverse()) {
+  for (const prim of iterDrawnDescendants(stage.GetPseudoRoot())) {
     if (!isRenderableGprim(prim) || owned.has(prim.GetPath())) continue;
     // A gprim carrying PhysicsCollisionAPI with a visual purpose renders AND
     // collides — standard Omniverse authoring (Isaac rooms apply it straight
@@ -1070,15 +1179,25 @@ export function bindSceneMeshes(
 
     const object = buildGprimObject(prim, stage, gprimOptions);
     if (!object) continue;
-    object.name = prim.GetName();
-    object.userData.kind = "scene";
-    object.userData.primPath = prim.GetPath();
+    tagObject(object, prim, "scene");
     placeAtLocal(object, prim);
     containerFor(prim).add(object);
     nodes.set(prim.GetPath(), object);
     attached++;
   }
   return attached;
+}
+
+/**
+ * Name an object after its prim, and mark it — along with the parts of a curve
+ * batch or an instancer — with what it is.
+ */
+function tagObject(object: THREE.Object3D, prim: Prim, kind: MeshKind | "scene"): void {
+  object.name = prim.GetName();
+  for (const part of [object, ...object.children]) {
+    part.userData.kind = kind;
+    part.userData.primPath = prim.GetPath();
+  }
 }
 
 /** Fix `object` at its prim's local transform (scenery is static). */
@@ -1099,14 +1218,13 @@ export function buildMeshMaterials(
   textures?: TextureProvider,
   onWarn?: (message: string) => void,
   mdl?: MdlModuleProvider,
+  resolution?: MaterialResolution,
 ): THREE.Material | THREE.Material[] {
+  const build = (binding?: Prim) =>
+    buildMeshMaterial(meshPrim, stage, textures, binding, onWarn, mdl, resolution);
   const subsets = stage ? getMaterialSubsets(meshPrim) : [];
-  if (subsets.length === 0)
-    return buildMeshMaterial(meshPrim, stage, textures, undefined, onWarn, mdl);
-  return [
-    ...subsets.map((s) => buildMeshMaterial(meshPrim, stage, textures, s.prim, onWarn, mdl)),
-    buildMeshMaterial(meshPrim, stage, textures, undefined, onWarn, mdl),
-  ];
+  if (subsets.length === 0) return build();
+  return [...subsets.map((s) => build(s.prim)), build()];
 }
 
 function attachGprim(
@@ -1122,15 +1240,15 @@ function attachGprim(
   const object = buildGprimObject(meshPrim, stage, options);
   if (!object) return;
 
-  object.name = meshPrim.GetName();
-  object.userData.kind = kind;
-  object.userData.primPath = meshPath;
+  tagObject(object, meshPrim, kind);
   // Collision gprims are loaded hidden; reveal via `robot.showCollision = true`.
   // They stay out of shadow passes even when revealed.
   if (kind === "collision") {
     object.visible = false;
-    object.castShadow = false;
-    object.receiveShadow = false;
+    for (const part of [object, ...object.children]) {
+      part.castShadow = false;
+      part.receiveShadow = false;
+    }
   }
   object.matrixAutoUpdate = false;
   object.matrix.fromArray(relativeTransform(linkPrim, meshPrim));
@@ -1156,74 +1274,7 @@ function relativeTransform(linkPrim: Prim, meshPrim: Prim): Mat4 {
   return m;
 }
 
-// --- triangulation & typed-array helpers -----------------------------------
-
-/** Fan-triangulate USD polygon faces into a flat triangle index list. */
-function triangulate(faceVertexCounts: number[], faceVertexIndices: number[]): number[] {
-  const tris: number[] = [];
-  let offset = 0;
-  for (const count of faceVertexCounts) {
-    for (let k = 2; k < count; k++) {
-      tris.push(
-        faceVertexIndices[offset]!,
-        faceVertexIndices[offset + k - 1]!,
-        faceVertexIndices[offset + k]!,
-      );
-    }
-    offset += count;
-  }
-  return tris;
-}
-
-/**
- * Triangulate subset by subset so each subset owns a contiguous run of the
- * index buffer, and register that run as a geometry group.
- */
-function triangulateBySubset(
-  geometry: THREE.BufferGeometry,
-  faceVertexCounts: number[],
-  faceVertexIndices: number[],
-  subsets: MaterialSubset[],
-): number[] {
-  const faceStart: number[] = [];
-  let offset = 0;
-  for (const count of faceVertexCounts) {
-    faceStart.push(offset);
-    offset += count;
-  }
-
-  const tris: number[] = [];
-  const emit = (face: number) => {
-    const start = faceStart[face]!;
-    const count = faceVertexCounts[face]!;
-    for (let k = 2; k < count; k++) {
-      tris.push(
-        faceVertexIndices[start]!,
-        faceVertexIndices[start + k - 1]!,
-        faceVertexIndices[start + k]!,
-      );
-    }
-  };
-
-  const claimed = new Uint8Array(faceVertexCounts.length);
-  subsets.forEach((subset, index) => {
-    const begin = tris.length;
-    for (const face of subset.faces) {
-      if (face < 0 || face >= faceVertexCounts.length || claimed[face]) continue;
-      claimed[face] = 1;
-      emit(face);
-    }
-    if (tris.length > begin) geometry.addGroup(begin, tris.length - begin, index);
-  });
-
-  const begin = tris.length;
-  for (let face = 0; face < faceVertexCounts.length; face++) {
-    if (!claimed[face]) emit(face);
-  }
-  if (tris.length > begin) geometry.addGroup(begin, tris.length - begin, subsets.length);
-
-  return tris;
-}
+// --- typed-array helpers -------------------------------------------------------
 
 function flat3(v: Vec3[]): number[] {
   const out = new Array<number>(v.length * 3);
@@ -1231,15 +1282,6 @@ function flat3(v: Vec3[]): number[] {
     out[i * 3] = v[i]![0];
     out[i * 3 + 1] = v[i]![1];
     out[i * 3 + 2] = v[i]![2];
-  }
-  return out;
-}
-
-function flat2(v: Vec2[]): number[] {
-  const out = new Array<number>(v.length * 2);
-  for (let i = 0; i < v.length; i++) {
-    out[i * 2] = v[i]![0];
-    out[i * 2 + 1] = v[i]![1];
   }
   return out;
 }

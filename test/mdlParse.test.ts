@@ -134,6 +134,8 @@ describe("parseMdlLiteral", () => {
     expect(parseMdlLiteral('"a \\"b\\""')).toBe('a "b"');
     expect(parseMdlLiteral("color(1.0, 0.5, 0.0)")).toEqual([1, 0.5, 0]);
     expect(parseMdlLiteral("float2(1, 2)")).toEqual([1, 2]);
+    expect(parseMdlLiteral("float(0.5)")).toBe(0.5);
+    expect(parseMdlLiteral("bool(true)")).toBe(true);
     expect(parseMdlLiteral("float4(0.5)")).toEqual([0.5, 0.5, 0.5, 0.5]);
   });
 
